@@ -52,6 +52,14 @@ PAGE_SIZES_PT = {
 
 MM_TO_PT = 72.0 / 25.4
 
+# 페이지 배치 방식
+LAYOUT_MODES = ("normalize", "rotate", "keep")
+LAYOUT_LABELS = {
+    "normalize": "전체 정리",
+    "rotate": "회전만 바로잡기",
+    "keep": "그대로 두기",
+}
+
 
 class UserInputError(ValueError):
     """잘못된 옵션·입력 파일 등 사용자에게 짧은 메시지로 알려야 하는 오류"""
@@ -85,6 +93,7 @@ class PageAction:
     body_w_after: float
     ocr_embed: bool = False
     strip_old_text: bool = False
+    out_size: Optional[Tuple[float, float]] = None  # None이면 지정 용지(A4 등), 아니면 이 크기(pt)로 출력
 
 
 def page_has_existing_text(page: pymupdf.Page, min_chars: int = 5) -> bool:
@@ -1152,6 +1161,41 @@ def map_rotated_rect_to_orig(
     return pymupdf.Rect(rot_rect)
 
 
+def ocr_rotated_into_orig(
+    src_doc: pymupdf.Document,
+    pno: int,
+    rot: int,
+    dpi: int,
+    langs: Sequence[str],
+) -> List[dict]:
+    """
+    누운 페이지를 회전 상태로 OCR한 뒤, 결과 좌표를 원래(누운) 페이지 좌표로 되돌림.
+    '그대로 두기'에서 tesseract처럼 누운 글자를 못 읽는 엔진을 쓸 때 사용. 글줄 방향(dir)도 원래 방향으로 지정.
+    """
+    tmp = build_temp_rotated_doc(src_doc, pno, rot)
+    try:
+        tp = tmp[0]
+        lines = run_ocr_on_page(tp, dpi=dpi, langs=langs) if has_sufficient_ink(tp) else []
+    finally:
+        tmp.close()
+    orig_rect = pymupdf.Rect(src_doc[pno].rect)
+    # show_pdf_page rotate=rot로 세웠다면 원래 페이지에서 글줄은 이 방향으로 진행
+    orig_dir = {270: (0.0, -1.0), 90: (0.0, 1.0), 180: (-1.0, 0.0)}.get(rot, (1.0, 0.0))
+
+    def back(box):
+        return tuple(map_rotated_rect_to_orig(pymupdf.Rect(box), orig_rect, rot))
+
+    out = []
+    for ln in lines:
+        item = dict(ln)
+        item["bbox"] = back(ln["bbox"])
+        item["dir"] = orig_dir
+        if ln.get("words"):
+            item["words"] = [(t, back(b)) for t, b in ln["words"]]
+        out.append(item)
+    return out
+
+
 def parse_rotate_overrides(spec: Optional[str]) -> dict:
     """'6:270,382:180' 형식의 수동 회전 지정 문자열 파싱 (1-based 페이지 -> 각도)"""
     result = {}
@@ -1230,7 +1274,12 @@ def normalize_pdf(
     report_path: Optional[Path] = None,
     verbose: bool = True,
     color_mode: str = "original",
+    layout: str = "normalize",
 ) -> List[PageAction]:
+    if layout not in LAYOUT_MODES:
+        raise UserInputError(f"--layout 값은 {', '.join(LAYOUT_MODES)} 중 하나여야 합니다: '{layout}'")
+    if layout == "keep":
+        auto_rotate = False  # 그대로 두기: 자동 회전도 하지 않음 (--rotate-pages 수동 지정만 반영)
     if color_mode not in COLOR_MODES:
         raise UserInputError(f"--color 값은 {', '.join(COLOR_MODES)} 중 하나여야 합니다: '{color_mode}'")
     out_w, out_h = PAGE_SIZES_PT[page_size.lower()]
@@ -1300,7 +1349,8 @@ def normalize_pdf(
     ocr_sample_budget = 10
     ocr_samples_used = 0
 
-    for i in range(0, total_pages, sample_step):
+    # 그대로 두기 모드는 자르기·배율 계산을 하지 않으므로 문서 전체 분석 생략
+    for i in (range(0, total_pages, sample_step) if layout != "keep" else ()):
         p = src_doc[i]
         im_r = get_primary_image_rect(p)
         if im_r.width < im_r.height:
@@ -1339,7 +1389,9 @@ def normalize_pdf(
     ref_body_ratio = float(statistics.median(body_ratios)) if body_ratios else 0.72
     footer_is_bottom = bot_folio_hits >= max(3, top_folio_hits * 3)
 
-    if verbose:
+    if verbose and layout != "normalize":
+        print(f"      배치 방식: {LAYOUT_LABELS[layout]} (페이지 크기·여백·배율은 원본 그대로)")
+    elif verbose:
         print(
             f"      기준 단면 종횡비={ref_aspect:.3f}, "
             f"기준 본문/종이 폭 비율={ref_body_ratio:.3f}, "
@@ -1350,7 +1402,12 @@ def normalize_pdf(
 
     # --- Pass 2: 각 페이지 분석 및 변환 계획 생성 ---
     if verbose:
-        print(f"[2/3] 페이지별 회전·분할·크롭·배율 계산 중 ({len(selected_indices)}페이지 대상)...")
+        step_desc = {
+            "normalize": "회전·분할·크롭·배율 계산",
+            "rotate": "회전 확인·OCR",
+            "keep": "OCR",
+        }[layout]
+        print(f"[2/3] 페이지별 {step_desc} 중 ({len(selected_indices)}페이지 대상)...")
 
     actions: List[PageAction] = []
     # actions[i]에 삽입할 OCR 라인과 그 라인 좌표계의 clip (Pass 3에서 재-OCR 없이 좌표만 변환해 재사용)
@@ -1364,6 +1421,7 @@ def normalize_pdf(
         "cover": 0,
         "ocr_applied": 0,
         "ocr_reused": 0,
+        "kept": 0,
     }
 
     for idx_pos, pno in enumerate(selected_indices):
@@ -1410,6 +1468,54 @@ def normalize_pdf(
         else:
             work_page = src_page
             work_ocr_lines = src_ocr_lines
+
+        if layout != "normalize":
+            # 회전만 바로잡기 / 그대로 두기: 페이지 전체를 같은 크기(회전 시 가로·세로 교체)로 옮김
+            if (
+                layout == "keep"
+                and rot == 0
+                and needs_ocr_embed
+                and ocr_backend == "tesseract"
+                and src_ocr_lines is not None
+            ):
+                # tesseract는 누운 글자를 못 읽으므로, 누운 페이지로 의심되면 세워서 읽은 뒤 좌표만 되돌림
+                im_chk = get_primary_image_rect(src_page)
+                if im_chk.width > im_chk.height * 1.05 or ocr_lines_look_unreliable(src_ocr_lines):
+                    r_t = detect_rotation_tesseract(src_page, ocr_langs)
+                    if r_t:
+                        work_ocr_lines = ocr_rotated_into_orig(src_doc, pno, r_t, ocr_dpi, ocr_langs)
+            wr = pymupdf.Rect(work_page.rect)
+            clip_orig = map_rotated_rect_to_orig(wr, orig_rect, rot)
+            reason_parts = ["keep"]
+            if rot != 0:
+                reason_parts.append(f"rot={rot}")
+            if needs_ocr_embed:
+                reason_parts.append(f"ocr={ocr_backend}")
+            actions.append(
+                PageAction(
+                    src_page=pno + 1,
+                    part="full",
+                    rotate=rot,
+                    clip_rect=(clip_orig.x0, clip_orig.y0, clip_orig.x1, clip_orig.y1),
+                    dest_rect=(0.0, 0.0, wr.width, wr.height),
+                    scale=1.0,
+                    reason="; ".join(reason_parts),
+                    body_w_before=0.0,
+                    body_w_after=0.0,
+                    ocr_embed=needs_ocr_embed,
+                    strip_old_text=strip_old_text,
+                    out_size=(wr.width, wr.height),
+                )
+            )
+            embed_sources.append(
+                (work_ocr_lines, wr) if needs_ocr_embed and work_ocr_lines is not None else None
+            )
+            stats["kept"] += 1
+            if tmp_doc is not None:
+                tmp_doc.close()
+            if verbose and (idx_pos + 1) % 25 == 0:
+                print(f"      진행: {idx_pos + 1}/{len(selected_indices)} 페이지 분석 완료")
+            continue
 
         work_im_rect = get_primary_image_rect(work_page)
         cover_flag = (pno == 0 or pno == total_pages - 1) and is_color_cover_page(work_page)
@@ -1504,7 +1610,12 @@ def normalize_pdf(
         if verbose and (idx_pos + 1) % 25 == 0:
             print(f"      진행: {idx_pos + 1}/{len(selected_indices)} 페이지 분석 완료")
 
-    if verbose:
+    if verbose and layout != "normalize":
+        print(
+            f"      분석 완료 -> 출력 총 {len(actions)}페이지 "
+            f"(회전 {stats['rotated']}, OCR신규 {stats['ocr_applied']}, 기존OCR유지 {stats['ocr_reused']})"
+        )
+    elif verbose:
         print(
             f"      분석 완료 -> 출력 총 {len(actions)}페이지 "
             f"(회전 {stats['rotated']}, 양면분할 {stats['split']}, "
@@ -1524,6 +1635,7 @@ def normalize_pdf(
                     "ref_body_ratio": round(ref_body_ratio, 4),
                     "ocr_mode": ocr_mode,
                     "color_mode": color_mode,
+                    "layout": layout,
                     "ocr_backend": ocr_backend,
                     "stats": stats,
                     "actions": [asdict(a) for a in actions],
@@ -1567,7 +1679,8 @@ def normalize_pdf(
 
     out_doc = pymupdf.open()
     for a_idx, a in enumerate(actions):
-        out_page = out_doc.new_page(width=out_w, height=out_h)
+        pw, ph = a.out_size if a.out_size else (out_w, out_h)
+        out_page = out_doc.new_page(width=pw, height=ph)
         src_clip_r = pymupdf.Rect(a.clip_rect)
         dest_r = pymupdf.Rect(a.dest_rect)
         out_page.show_pdf_page(
@@ -1636,7 +1749,8 @@ def _ask_menu(title: str, rows: List[Tuple[str, str, str, str]], notes: Sequence
     번호나 값 이름(예: 'bw')을 입력받아 해당 값을 반환.
     """
     name_w = max(_display_width(r[1]) for r in rows) + 2
-    time_w = max(_display_width(r[2]) for r in rows) + 2
+    time_w = max(_display_width(r[2]) for r in rows)
+    time_w = time_w + 2 if time_w else 0
     print(title)
     for i, (_, name, t, desc) in enumerate(rows, 1):
         print(f"  {i}) {_pad(name, name_w)}{_pad(t, time_w)}{desc}")
@@ -1704,6 +1818,16 @@ def ask_ocr_mode(input_path: Path, pages_spec: Optional[str]) -> str:
     return _ask_menu(f"OCR(글자 인식) 방식을 선택하세요:  [{info}]", rows)
 
 
+def ask_layout_mode() -> str:
+    """실행할 때 페이지 배치(자르기·확대) 방식을 고르게 함"""
+    rows = [
+        ("normalize", "전체 정리", "", "회전·양면 분할·손가락/책등 자르기·글자 크기 통일·A4 등 용지 통일"),
+        ("rotate", "회전만 바로잡기", "", "누운·뒤집힌 페이지만 세우고, 크기·여백·배율은 원본 그대로"),
+        ("keep", "그대로 두기", "", "페이지는 손대지 않고 OCR·색상 처리만"),
+    ]
+    return _ask_menu("페이지 배치 방식을 선택하세요:", rows)
+
+
 def ask_color_mode() -> str:
     """실행할 때 색상 처리 방식을 번호로 고르게 함"""
     # 시간은 300dpi 스캔 기준 맥 실측값
@@ -1734,6 +1858,13 @@ def main():
     parser.add_argument("--margin-mm", type=float, default=8.0, help="최소 안전 여백 mm (기본: 8.0)")
     parser.add_argument("--target-text-width-ratio", type=float, default=0.70, help="출력 폭 대비 목표 본문 폭 비율 (기본: 0.70)")
     parser.add_argument(
+        "--layout",
+        choices=list(LAYOUT_MODES),
+        default=None,
+        help="페이지 배치: normalize=전체 정리(자르기·배율·용지 통일), rotate=회전만 바로잡기, "
+             "keep=그대로 두기(OCR·색상만) (지정하지 않으면 실행할 때 물어봄)",
+    )
+    parser.add_argument(
         "--color",
         choices=list(COLOR_MODES),
         default=None,
@@ -1761,6 +1892,8 @@ def main():
 
     # 옵션으로 지정하지 않은 항목은, 터미널에서 직접 실행했으면 메뉴로 묻고 스크립트·파이프 실행이면 기본값
     interactive = sys.stdin.isatty() and not args.dry_run
+    if args.layout is None:
+        args.layout = ask_layout_mode() if interactive else "normalize"
     if args.ocr is None:
         args.ocr = ask_ocr_mode(args.input, args.pages) if interactive else "auto"
     if args.color is None:
@@ -1768,7 +1901,8 @@ def main():
 
     output_path = args.output
     if output_path is None and not args.dry_run:
-        suffix = {"original": "_정리본", "bw": "_정리본_흑백", "enhance": "_정리본_보정", "gray": "_정리본_회색"}[args.color]
+        suffix = {"normalize": "_정리본", "rotate": "_회전보정", "keep": "_원본크기"}[args.layout]
+        suffix += {"original": "", "bw": "_흑백", "enhance": "_보정", "gray": "_회색"}[args.color]
         output_path = args.input.with_name(f"{args.input.stem}{suffix}.pdf")
 
     try:
@@ -1798,6 +1932,7 @@ def _run(args, output_path: Optional[Path]) -> None:
         report_path=args.report,
         verbose=not args.quiet,
         color_mode=args.color,
+        layout=args.layout,
     )
 
 

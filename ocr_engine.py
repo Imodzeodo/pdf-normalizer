@@ -541,18 +541,37 @@ def transform_ocr_lines(
     return transformed
 
 
+def _line_angle(ln: Dict) -> int:
+    """글줄 진행 방향(dir)을 insert_text의 rotate 값으로: 0=→, 90=↑, 180=←, 270=↓"""
+    dx, dy = ln.get("dir", (1.0, 0.0))
+    if abs(dx) >= abs(dy):
+        return 0 if dx >= 0 else 180
+    return 90 if dy < 0 else 270
+
+
+def _run_span(box, angle: int) -> Tuple[float, float]:
+    """상자를 글줄 진행 방향 축으로 본 (시작, 끝) 좌표"""
+    x0, y0, x1, y1 = box
+    return {0: (x0, x1), 90: (y1, y0), 180: (x1, x0), 270: (y0, y1)}[angle]
+
+
 def _insert_invisible_text(
     shape: "pymupdf.Shape",
     txt: str,
-    x0: float,
-    x1: float,
-    y0: float,
-    y1: float,
+    run_start: float,
+    run_end: float,
+    line_box,
+    angle: int = 0,
 ) -> bool:
-    """txt를 (x0..x1, y0..y1) 상자 폭에 정확히 맞춰 투명 텍스트로 삽입"""
-    box_w = max(1.0, x1 - x0)
-    box_h = max(4.0, y1 - y0)
-    fsize = max(3.5, box_h * 0.85)
+    """
+    txt를 글줄 진행 방향(angle)으로 run_start~run_end 길이에 정확히 맞춰 투명 텍스트로 삽입.
+    line_box는 줄 전체 상자 (글자 높이·기준선 계산용). 누운 페이지를 그대로 둘 때도 글자 방향대로 들어감.
+    """
+    x0, y0, x1, y1 = line_box
+    thick = (y1 - y0) if angle in (0, 180) else (x1 - x0)
+    thick = max(4.0, thick)
+    length = max(1.0, abs(run_end - run_start))
+    fsize = max(3.5, thick * 0.85)
     # 폭은 실제로 PDF에 들어가는 글꼴 기준으로 계산해야 함: 예약 CJK 글꼴 "korea"는 PDF에서
     # 공백·영문·숫자까지 모두 1em 고정폭으로 그려지므로, 비례폭 Font("korea").text_length를 쓰면
     # 공백/영문이 나올 때마다 위치가 밀림
@@ -560,16 +579,24 @@ def _insert_invisible_text(
     if tw <= 0:
         return False
     # 극단적 왜곡 방지 (예: 1글자 박스 노이즈)
-    sx = max(0.25, min(3.0, box_w / tw))
-    baseline_y = y1 - box_h * 0.12
-    pt = pymupdf.Point(x0, baseline_y)
+    k = max(0.25, min(3.0, length / tw))
+    base = thick * 0.12
+    if angle == 0:
+        pt, m = pymupdf.Point(run_start, y1 - base), pymupdf.Matrix(k, 1.0)
+    elif angle == 180:
+        pt, m = pymupdf.Point(run_start, y0 + base), pymupdf.Matrix(k, 1.0)
+    elif angle == 90:
+        pt, m = pymupdf.Point(x1 - base, run_start), pymupdf.Matrix(1.0, k)
+    else:
+        pt, m = pymupdf.Point(x0 + base, run_start), pymupdf.Matrix(1.0, k)
     shape.insert_text(
         pt,
         txt,
         fontname="korea",
         fontsize=fsize,
+        rotate=angle,
         render_mode=3,  # invisible searchable text
-        morph=(pt, pymupdf.Matrix(sx, 1.0)),
+        morph=(pt, m),
     )
     return True
 
@@ -578,7 +605,7 @@ def embed_ocr_text_layer(page: pymupdf.Page, ocr_lines: List[Dict]) -> int:
     """
     출력 PDF 페이지에 검색·복사 가능한 투명(render_mode=3) 한글/영문 OCR 텍스트 레이어를 삽입.
     단어 박스가 있으면 단어마다 실제 위치·폭에 맞춰 넣어(줄 높이는 통일) 드래그 선택이 글자와 어긋나지 않게 하고,
-    없으면 줄 전체를 morph 행렬로 bounding box 폭에 맞춤.
+    없으면 줄 전체를 morph 행렬로 bounding box 폭에 맞춤. 세로·거꾸로 놓인 글줄은 그 방향대로 넣음.
     """
     if not ocr_lines:
         return 0
@@ -594,21 +621,28 @@ def embed_ocr_text_layer(page: pymupdf.Page, ocr_lines: List[Dict]) -> int:
         txt = ln["text"].strip()
         if not txt:
             continue
-        x0, y0, x1, y1 = ln["bbox"]
+        box = ln["bbox"]
+        angle = _line_angle(ln)
         words = ln.get("words")
         if words:
             ok = False
             words = [(t.strip(), b) for t, b in words if t.strip()]
-            for i, (wtxt, (wx0, _wy0, wx1, _wy1)) in enumerate(words):
-                if i + 1 < len(words) and words[i + 1][1][0] > wx0 + 1.0:
+            spans = [_run_span(b, angle) for _, b in words]
+            forward = angle in (0, 270)  # 진행 방향으로 좌표가 커지는지
+            for i, (wtxt, _b) in enumerate(words):
+                st, en = spans[i]
+                nxt = spans[i + 1][0] if i + 1 < len(words) else None
+                if nxt is not None and ((nxt > st + 1.0) if forward else (nxt < st - 1.0)):
                     # "단어+공백"을 다음 단어 시작점까지 채움: 띄어쓰기가 복사되고, 글자 진행이 끊기지 않아
                     # 한 줄로 인식됨 (공백이 다음 단어를 넘어가면 뷰어가 단어마다 줄을 바꿔버림)
-                    ok = _insert_invisible_text(shape, wtxt + " ", wx0, words[i + 1][1][0], y0, y1) or ok
+                    ok = _insert_invisible_text(shape, wtxt + " ", st, nxt, box, angle) or ok
                 else:
-                    ok = _insert_invisible_text(shape, wtxt, wx0, wx1, y0, y1) or ok
+                    ok = _insert_invisible_text(shape, wtxt, st, en, box, angle) or ok
             if ok:
                 inserted += 1
-        elif _insert_invisible_text(shape, txt, x0, x1, y0, y1):
-            inserted += 1
+        else:
+            st, en = _run_span(box, angle)
+            if _insert_invisible_text(shape, txt, st, en, box, angle):
+                inserted += 1
     shape.commit()
     return inserted
