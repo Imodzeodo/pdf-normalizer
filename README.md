@@ -1,0 +1,85 @@
+# pdf-normalizer (`pdfnorm`)
+
+vFlat 등 스마트폰·북스캔 PDF의 들쭉날쭉한 페이지 크기, 글자 크기(확대/축소 비율), 여백, 손가락/책 두께, 양면 스프레드, 회전 페이지를 자동으로 정리하고, **OCR이 안 된 페이지에는 자동으로 한글·영어 OCR까지 입혀주는** CLI 도구입니다.
+
+원본 JPEG 이미지를 재압축하지 않고 무손실 PDF 좌표 변환(`PyMuPDF`)으로 처리하므로 **화질 저하가 없고, 기존 OCR이 있으면 그대로 보존, 없으면 macOS Apple Vision(Neural Engine)으로 투명 검색/복사 텍스트 레이어를 자동 삽입**합니다.
+
+## 주요 기능
+
+- **자동 OCR (`--ocr auto`, 기본값)**:
+  - 이미 OCR 텍스트가 있는 페이지는 기존 텍스트를 그대로 재사용 (추가 시간 0초)
+  - OCR이 없는 순수 이미지 스캔 페이지는 macOS 내장 **Apple Vision OCR** (타 OS는 `tesseract` 자동 폴백)으로 한국어+영어 인식 후 **검색·드래그 복사 가능한 투명 텍스트 레이어** 삽입
+  - OCR 결과를 분석 파이프라인에도 바로 투입하므로, **OCR이 전혀 없는 순수 이미지 PDF에서도 양면 분할·회전 교정·손가락 제거·글자 크기 통일이 똑같이 정밀하게 작동**
+- **출력 규격 통일**: A4 세로(`595.28 × 841.89 pt`), Letter, B5, A5 지원
+- **양면 자동 분할**: 펼쳐진 양면 스캔 페이지를 제본선 기준으로 2페이지 분할
+- **회전 자동 교정**: 90도 옆으로 누운 페이지 및 180도 거꾸로 뒤집힌 페이지 자동 정방향 회전
+- **손가락·책 두께·검은 테두리 자동 제거**: 책등 세로 경계선 및 외곽 스캔 테두리 제거
+- **본문 글자 크기(배율) 및 가로 정렬 통일**: 페이지마다 다른 촬영 배율을 본문 컬럼 폭 기준으로 통일 (표지·목차·판권·빈 페이지는 비율 왜곡 없이 종이 맞춤)
+
+## 설치 및 업그레이드 (macOS / Linux)
+
+### `uv` 사용 (권장)
+
+```bash
+# 최초 설치 (macOS에서는 Apple Vision 의존성까지 자동 설치)
+uv tool install git+https://github.com/Imodzeodo/pdf-normalizer.git
+
+# 최신 버전으로 업그레이드
+uv tool upgrade pdf-normalizer
+```
+
+### `pip` 사용
+
+```bash
+pip3 install --upgrade git+https://github.com/Imodzeodo/pdf-normalizer.git
+```
+
+## 사용 방법
+
+```bash
+# 기본 실행 (A4 세로 통일 + 양면 분할 + 회전 교정 + 손가락/책등 제거 + 글자 배율 통일 + 자동 OCR)
+# 결과 파일은 원본과 같은 폴더에 '<원본파일명>_정리본.pdf'로 저장됩니다.
+pdfnorm "스캔책.pdf"
+
+# 기존 OCR이 있더라도 무시하고 Apple Vision으로 전체 새로 OCR
+pdfnorm "스캔책.pdf" --ocr force
+
+# OCR 완전 끄기
+pdfnorm "스캔책.pdf" --ocr off
+
+# 출력 파일 경로 및 용지 지정
+pdfnorm "스캔책.pdf" -o "정리본.pdf" --page-size a4
+
+# 일부 페이지만 테스트
+pdfnorm "스캔책.pdf" --pages "1,6,40-45,127" -o "테스트.pdf"
+
+# 특정 페이지 회전 수동 지정 (예: 6쪽 시계90도=270, 382쪽 180도)
+pdfnorm "스캔책.pdf" --rotate-pages "6:270,382:180"
+
+# 저장 없이 분석 리포트만 확인
+pdfnorm "스캔책.pdf" --dry-run
+```
+
+## 주요 옵션
+
+| 옵션 | 기본값 | 설명 |
+| --- | --- | --- |
+| `-o, --output` | `<원본>_정리본.pdf` | 출력 PDF 경로 |
+| `--page-size` | `a4` | 출력 용지 규격 (`a4`, `letter`, `b5`, `a5`) |
+| `--ocr` | `auto` | OCR 모드 (`auto`: 텍스트 없는 페이지만 OCR, `force`: 전체 재OCR, `off`: 끔) |
+| `--ocr-lang` | `ko-KR,en-US` | OCR 인식 언어 (쉼표 구분) |
+| `--ocr-dpi` | `200` | OCR 렌더링 해상도 (DPI) |
+| `--split-spreads` / `--no-split-spreads` | 켜짐 | 양면 페이지 자동 분할 |
+| `--auto-rotate` / `--no-auto-rotate` | 켜짐 | 90도·180도 회전 페이지 자동 교정 |
+| `--crop-artifacts` / `--no-crop-artifacts` | 켜짐 | 손가락·책등·외곽 검은 테두리 제거 |
+| `--normalize-scale` / `--no-normalize-scale` | 켜짐 | 본문 글자 크기(배율) 통일 |
+| `--margin-mm` | `8.0` | 최소 안전 여백 (mm) |
+| `--target-text-width-ratio` | `0.70` | 출력 용지 폭 대비 목표 본문 폭 비율 |
+| `--pages` | 전체 | 특정 페이지 범위만 처리 (예: `1,40-45`) |
+| `--rotate-pages` | 없음 | 특정 페이지 회전 수동 지정 (예: `6:270,382:180`) |
+| `--dry-run` | 꺼짐 | 파일 생성 없이 분석 계획만 출력 |
+| `--report` | 없음 | 상세 변환 리포트 JSON 저장 경로 |
+
+## 라이선스
+
+이 프로젝트는 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 하에 배포됩니다.
