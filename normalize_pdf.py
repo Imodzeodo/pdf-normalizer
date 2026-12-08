@@ -31,6 +31,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pymupdf
 
+from color_filter import COLOR_MODE_LABELS, COLOR_MODES, apply_color_mode
 from ocr_engine import (
     detect_rotation_tesseract,
     embed_ocr_text_layer,
@@ -1228,7 +1229,10 @@ def normalize_pdf(
     dry_run: bool = False,
     report_path: Optional[Path] = None,
     verbose: bool = True,
+    color_mode: str = "original",
 ) -> List[PageAction]:
+    if color_mode not in COLOR_MODES:
+        raise UserInputError(f"--color 값은 {', '.join(COLOR_MODES)} 중 하나여야 합니다: '{color_mode}'")
     out_w, out_h = PAGE_SIZES_PT[page_size.lower()]
     min_margin_pt = margin_mm * MM_TO_PT
     target_body_w = out_w * target_text_width_ratio
@@ -1519,6 +1523,7 @@ def normalize_pdf(
                     "ref_aspect": round(ref_aspect, 4),
                     "ref_body_ratio": round(ref_body_ratio, 4),
                     "ocr_mode": ocr_mode,
+                    "color_mode": color_mode,
                     "ocr_backend": ocr_backend,
                     "stats": stats,
                     "actions": [asdict(a) for a in actions],
@@ -1546,6 +1551,19 @@ def normalize_pdf(
     assert output_path is not None
     if verbose:
         print(f"[3/3] PDF 생성 중: {output_path}")
+
+    if color_mode != "original":
+        # 메모리에 열린 원본 문서의 페이지 이미지를 그 자리에서 교체 (원본 파일은 건드리지 않음)
+        # OCR·분석은 이미 끝났으므로 원본 이미지 기준 결과가 그대로 쓰임
+        if verbose:
+            print(f"      색상 처리: {COLOR_MODE_LABELS[color_mode]}")
+        used_pages = sorted({a.src_page - 1 for a in actions})
+        cstats = apply_color_mode(src_doc, used_pages, color_mode, verbose=verbose)
+        if verbose:
+            msg = f"      색상 처리 완료: 이미지 {cstats['processed']}개"
+            if cstats["skipped_photo"]:
+                msg += f", 사진·컬러 화보로 보여 원본 유지 {cstats['skipped_photo']}개"
+            print(msg)
 
     out_doc = pymupdf.open()
     for a_idx, a in enumerate(actions):
@@ -1602,6 +1620,106 @@ def normalize_pdf(
     return actions
 
 
+def _display_width(text: str) -> int:
+    """터미널 표시 폭 (한글 등 전각 문자는 2칸)"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _ask_menu(title: str, rows: List[Tuple[str, str, str, str]], notes: Sequence[str] = ()) -> str:
+    """
+    번호 선택 메뉴. rows: (값, 이름, 시간, 설명). 1번이 기본값(Enter).
+    번호나 값 이름(예: 'bw')을 입력받아 해당 값을 반환.
+    """
+    name_w = max(_display_width(r[1]) for r in rows) + 2
+    time_w = max(_display_width(r[2]) for r in rows) + 2
+    print(title)
+    for i, (_, name, t, desc) in enumerate(rows, 1):
+        print(f"  {i}) {_pad(name, name_w)}{_pad(t, time_w)}{desc}")
+    for line in notes:
+        print(f"  {line}")
+    by_key = {str(i): r[0] for i, r in enumerate(rows, 1)}
+    by_key.update({r[0]: r[0] for r in rows})
+    by_key[""] = rows[0][0]
+    while True:
+        try:
+            ans = input("번호 입력 [Enter=1]: ").strip().lower()
+        except EOFError:
+            print()
+            return rows[0][0]
+        except KeyboardInterrupt:
+            print("\n취소했습니다.")
+            sys.exit(130)
+        if ans in by_key:
+            choice = by_key[ans]
+            print(f"-> {next(r[1] for r in rows if r[0] == choice)}\n")
+            return choice
+        print(f"1~{len(rows)} 중에서 골라 주세요.")
+
+
+def _fmt_duration(sec: float) -> str:
+    if sec < 60:
+        return f"약 {max(1, int(round(sec)))}초"
+    m = sec / 60.0
+    return f"약 {int(round(m))}분" if m < 90 else f"약 {m / 60.0:.1f}시간"
+
+
+# 쪽당 OCR 시간 (맥 Apple Vision / tesseract 실측, 200dpi)
+_OCR_SEC_PER_PAGE = {"apple-vision": 1.2, "tesseract": 3.7}
+
+
+def ask_ocr_mode(input_path: Path, pages_spec: Optional[str]) -> str:
+    """실행할 때 OCR 방식을 고르게 함 (문서에 이미 텍스트가 있는 쪽 수와 예상 시간 표시)"""
+    backend = get_ocr_backend()
+    if backend is None:
+        print("OCR 엔진(Apple Vision 또는 tesseract)이 없어 OCR 없이 진행합니다. (설치 방법은 README 참고)\n")
+        return "off"
+    total = with_text = 0
+    try:
+        with pymupdf.open(str(input_path)) as doc:
+            if not doc.needs_pass:
+                idx = parse_page_selection(pages_spec, len(doc))
+                total = len(idx)
+                with_text = sum(1 for i in idx if page_has_existing_text(doc[i]))
+    except Exception:
+        total = 0
+    per = _OCR_SEC_PER_PAGE.get(backend, 2.0)
+    engine = "Apple Vision" if backend == "apple-vision" else "Tesseract"
+    if total:
+        info = f"현재 문서: {total}쪽 중 {with_text}쪽에 이미 텍스트(OCR)가 있음 · 엔진: {engine}"
+        auto_t = f"+{_fmt_duration((total - with_text) * per)}" if total > with_text else "추가 시간 없음"
+        force_t = f"+{_fmt_duration(total * per)}"
+    else:
+        info = f"엔진: {engine}"
+        auto_t = force_t = f"쪽당 +{per:.0f}초"
+    rows = [
+        ("auto", "자동", auto_t, "텍스트 없는 쪽만 인식, 기존 텍스트는 그대로 사용"),
+        ("force", "전체 새로", force_t, "기존 텍스트를 지우고 모든 쪽 다시 인식 (기존 OCR이 엉망일 때)"),
+        ("off", "끄기", "추가 시간 없음", "가장 빠름, 새로 인식하지 않음 (기존 텍스트는 유지)"),
+    ]
+    return _ask_menu(f"OCR(글자 인식) 방식을 선택하세요:  [{info}]", rows)
+
+
+def ask_color_mode() -> str:
+    """실행할 때 색상 처리 방식을 번호로 고르게 함"""
+    # 시간은 300dpi 스캔 기준 맥 실측값
+    rows = [
+        ("original", "원본 유지", "추가 시간 없음", "화질 그대로"),
+        ("bw", "흑백", "쪽당 +0.2초", "검정·흰색 두 색만, 글자 가장 선명, 파일 가장 작음"),
+        ("enhance", "컬러 유지 + 대비 보정", "쪽당 +0.3초", "배경 하얗게, 글자 진하게, 색은 그대로"),
+        ("gray", "회색조 + 대비 보정", "쪽당 +0.2초", "배경 하얗게, 글자 진하게, 회색 단계 유지"),
+    ]
+    return _ask_menu(
+        "색상 처리 방식을 선택하세요:",
+        rows,
+        notes=["(시간은 300dpi 스캔 기준 추가 시간. 사진·컬러 화보 페이지는 자동으로 원본 유지)"],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="스캔 PDF의 페이지 크기·글자 크기(배율)·여백을 통일하고 양면/회전/손가락을 자동 보정합니다."
@@ -1615,7 +1733,19 @@ def main():
     parser.add_argument("--normalize-scale", action=argparse.BooleanOptionalAction, default=True, help="본문 글자 크기(배율) 통일 (기본: 켜짐)")
     parser.add_argument("--margin-mm", type=float, default=8.0, help="최소 안전 여백 mm (기본: 8.0)")
     parser.add_argument("--target-text-width-ratio", type=float, default=0.70, help="출력 폭 대비 목표 본문 폭 비율 (기본: 0.70)")
-    parser.add_argument("--ocr", choices=["auto", "force", "off"], default="auto", help="OCR 모드: auto=텍스트 없는 페이지만 OCR(기본), force=전체 재OCR, off=OCR 끔")
+    parser.add_argument(
+        "--color",
+        choices=list(COLOR_MODES),
+        default=None,
+        help="색상 처리: original=원본 유지, bw=흑백, enhance=컬러 유지+대비 보정, gray=회색조+대비 보정 "
+             "(지정하지 않으면 실행할 때 물어봄)",
+    )
+    parser.add_argument(
+        "--ocr",
+        choices=["auto", "force", "off"],
+        default=None,
+        help="OCR 모드: auto=텍스트 없는 페이지만 OCR, force=전체 재OCR, off=OCR 끔 (지정하지 않으면 실행할 때 물어봄)",
+    )
     parser.add_argument("--ocr-lang", type=str, default="ko-KR,en-US", help="OCR 언어 목록, 쉼표 구분 (기본: ko-KR,en-US)")
     parser.add_argument("--ocr-dpi", type=int, default=200, help="OCR 렌더링 해상도 DPI (기본: 200)")
     parser.add_argument("--pages", type=str, default=None, help="특정 페이지만 처리 (예: '1,6,40-42,127')")
@@ -1629,9 +1759,17 @@ def main():
         print(f"오류: 입력 파일을 찾을 수 없습니다: {args.input}", file=sys.stderr)
         sys.exit(1)
 
+    # 옵션으로 지정하지 않은 항목은, 터미널에서 직접 실행했으면 메뉴로 묻고 스크립트·파이프 실행이면 기본값
+    interactive = sys.stdin.isatty() and not args.dry_run
+    if args.ocr is None:
+        args.ocr = ask_ocr_mode(args.input, args.pages) if interactive else "auto"
+    if args.color is None:
+        args.color = ask_color_mode() if interactive else "original"
+
     output_path = args.output
     if output_path is None and not args.dry_run:
-        output_path = args.input.with_name(f"{args.input.stem}_정리본.pdf")
+        suffix = {"original": "_정리본", "bw": "_정리본_흑백", "enhance": "_정리본_보정", "gray": "_정리본_회색"}[args.color]
+        output_path = args.input.with_name(f"{args.input.stem}{suffix}.pdf")
 
     try:
         _run(args, output_path)
@@ -1659,6 +1797,7 @@ def _run(args, output_path: Optional[Path]) -> None:
         dry_run=args.dry_run,
         report_path=args.report,
         verbose=not args.quiet,
+        color_mode=args.color,
     )
 
 
