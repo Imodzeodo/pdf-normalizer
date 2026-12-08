@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdf-normalizer"
-version = "0.2.0"
+version = "0.2.1"
 description = "스캔 도서(vFlat 등) PDF 페이지 크기·글자 크기(배율)·여백 통일, 양면 분할, 자동 OCR CLI 도구"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

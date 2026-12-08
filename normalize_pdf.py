@@ -189,50 +189,212 @@ def detect_180_rotation(
     return 0
 
 
+def count_line_peaks(proj: np.ndarray, min_val: float = 0.015, max_band_width: int = 32) -> int:
+    """1D 잉크 투영 프로파일에서 글줄에 해당하는 주기적 봉우리(연속 구간) 개수를 셈"""
+    if proj.size < 10:
+        return 0
+    # 배경 평균보다 뚜렷하게 어두운 구간만 글줄 후보로 간주
+    thresh = max(min_val, float(np.median(proj)) + 0.012)
+    active = proj > thresh
+    peaks = 0
+    in_run = False
+    run_len = 0
+    for v in active:
+        if v:
+            if not in_run:
+                in_run = True
+                run_len = 1
+            else:
+                run_len += 1
+        else:
+            if in_run:
+                if 1 <= run_len <= max_band_width:
+                    peaks += 1
+                in_run = False
+                run_len = 0
+    if in_run and 1 <= run_len <= max_band_width:
+        peaks += 1
+    return peaks
+
+
+def detect_spine_columns_mask(gray: np.ndarray, dark_thresh: int = 175) -> np.ndarray:
+    """
+    페이지 위에서 아래까지 끊어짐 없이 길게 관통하는 진짜 책등/테두리 세로선 열(column) 마스크 반환.
+    90도 누워있는 본문 글줄은 글자/자모 사이 빈 틈으로 인해 최대 연속 검은 길이(max_run)가
+    높이의 2~5%에 불과하지만, 책등/페이지 경계 세로선은 20% 이상 길게 연속됨.
+    """
+    h, w = gray.shape
+    mid = gray[int(h * 0.05):max(1, int(h * 0.95)), :]
+    mh = mid.shape[0]
+    if mh < 20:
+        return np.zeros(w, dtype=bool)
+
+    dark_bool = mid < dark_thresh
+    col_dark = (mid < 165).mean(axis=0)
+    # 1차 후보: 어두운 픽셀 비율이 22% 이상인 열만 정밀 검사 (속도 최적화)
+    cand_cols = np.where(col_dark > 0.22)[0]
+    mask = np.zeros(w, dtype=bool)
+    if len(cand_cols) == 0:
+        return mask
+
+    # 약간의 스캔 끊김(1~2px)은 허용하기 위해 세로 3px 윈도우로 부드럽게 연결한 뒤 최대 연속 길이 측정
+    min_run = max(12, int(mh * 0.20))
+    for c in cand_cols:
+        col = dark_bool[:, c]
+        # 1px 끊김 메우기: col[i] or (col[i-1] and col[i+1])
+        filled = col.copy()
+        if mh >= 3:
+            filled[1:-1] |= (col[:-2] & col[2:])
+        # 최대 연속 True 길이 계산
+        padded = np.concatenate(([False], filled, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.where(diffs == 1)[0]
+        ends = np.where(diffs == -1)[0]
+        max_run = int((ends - starts).max()) if len(starts) > 0 else 0
+        if max_run >= min_run:
+            mask[c] = True
+    return mask
+
+
+def detect_text_dir_rotation(page: pymupdf.Page) -> int:
+    """
+    PDF 자체 텍스트 레이어의 line['dir'] 방향 벡터로 90/180/270도 회전을 즉시 감지.
+    PyMuPDF show_pdf_page(..., rotate=rot) 기준: 270=시계90, 90=반시계90, 180=뒤집기.
+    """
+    d = page.get_text("dict")
+    counts = {0: 0, 90: 0, 180: 0, 270: 0}
+    total = 0
+    for b in d["blocks"]:
+        if b["type"] != 0:
+            continue
+        for l in b["lines"]:
+            txt = "".join(s["text"] for s in l["spans"]).strip()
+            n_ch = len(txt.replace(" ", ""))
+            if n_ch < 4:
+                continue
+            dx, dy = l["dir"]
+            if dx > 0.7:
+                counts[0] += n_ch
+            elif dx < -0.7:
+                counts[180] += n_ch
+            elif dy < -0.7:
+                # 텍스트가 아래->위로 향함 (반시계 90도 누워있음 -> 시계 90도 = 270 회전 필요)
+                counts[270] += n_ch
+            elif dy > 0.7:
+                # 텍스트가 위->아래로 향함 (시계 90도 누워있음 -> 반시계 90도 = 90 회전 필요)
+                counts[90] += n_ch
+            else:
+                continue
+            total += n_ch
+    if total < 20:
+        return 0
+    best_rot, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    if best_rot != 0 and best_cnt / total >= 0.60:
+        return best_rot
+    return 0
+
+
 def detect_90_rotation(
     page: pymupdf.Page,
+    ref_aspect: float = 0.66,
     precomputed_lines: Optional[List[dict]] = None,
 ) -> int:
     """
-    가로 페이지가 90도 회전되어 누워 있는지 감지.
-    반환값은 PyMuPDF show_pdf_page()의 rotate 인자 (0, 90=반시계90, 270=시계90).
+    페이지가 90도(또는 텍스트 방향상 180도) 회전되어 누워 있는지 감지.
+    OCR 텍스트가 없는 순수 이미지 PDF(윈도우 등), ABBYY 오인식으로 글자가 깨진 회전 페이지,
+    글줄이 적은 챕터 표지/일러스트 회전 페이지까지 모두 정확히 감지.
+    반환값은 PyMuPDF show_pdf_page()의 rotate 인자 (0, 90=반시계90, 180, 270=시계90).
     """
-    r = page.rect
-    if r.width <= r.height:
-        return 0
+    # 1) PDF 자체 텍스트 방향 벡터(line['dir'])가 명확하면 가로/세로 무관 즉시 판정
+    dir_rot = detect_text_dir_rotation(page)
+    if dir_rot != 0:
+        return dir_rot
 
     im_r = get_primary_image_rect(page)
+    r = page.rect
+    if r.width <= r.height and im_r.width <= im_r.height:
+        return 0
+
+    aspect = im_r.width / max(1.0, im_r.height)
     tm = analyze_text_metrics(page, im_r, precomputed_lines=precomputed_lines)
 
-    # 텍스트가 거의 없는 빈 페이지(예: 쪽번호만 있는 페이지)는 책등 세로선을
-    # 회전된 글줄로 오인하지 않도록 회전 대상에서 제외
-    if tm.n_chars < 40 or tm.content_bbox is None:
-        return 0
+    # OCR이 회전된 글자를 억지로 읽어 1~2글자씩 깨져 있는 상태인지 판별
+    # (예: ABBYY가 90도 누운 한글을 '표\n쯓\n8\n|\nII...'처럼 1~2글자 줄들로 깨뜨린 경우)
+    avg_chars_per_line = (tm.n_chars / max(1, tm.n_lines)) if tm.n_lines > 0 else 0.0
+    is_garbled_ocr = (tm.n_chars > 0 and tm.n_chars < 120 and avg_chars_per_line < 3.5)
 
-    # 책등 세로선을 배제하고 순수 텍스트 영역 내부만 검사
-    tx0, ty0, tx1, ty1 = tm.content_bbox
-    pad = 8.0
-    text_roi_rect = pymupdf.Rect(
-        max(im_r.x0, tx0 - pad),
-        max(im_r.y0, ty0 - pad),
-        min(im_r.x1, tx1 + pad),
-        min(im_r.y1, ty1 + pad),
-    )
-    if text_roi_rect.width < 30 or text_roi_rect.height < 30:
-        return 0
+    text_cx = im_r.x0 + im_r.width * 0.5
+    rotated_detected = False
 
-    gray = render_gray(page, dpi=48, clip=text_roi_rect)
-    roi = (gray < 185).astype(np.float32)
-    if roi.mean() < 0.005:
-        return 0
+    if tm.n_chars >= 40 and not is_garbled_ocr and tm.content_bbox is not None:
+        # 정상 OCR 텍스트가 있는 경우: 순수 텍스트 영역 내부에서 가로/세로 글줄 투영 비교
+        tx0, ty0, tx1, ty1 = tm.content_bbox
+        text_cx = (tx0 + tx1) / 2.0
+        pad = 8.0
+        text_roi_rect = pymupdf.Rect(
+            max(im_r.x0, tx0 - pad),
+            max(im_r.y0, ty0 - pad),
+            min(im_r.x1, tx1 + pad),
+            min(im_r.y1, ty1 + pad),
+        )
+        if text_roi_rect.width >= 30 and text_roi_rect.height >= 30:
+            gray = render_gray(page, dpi=48, clip=text_roi_rect)
+            roi = (gray < 185).astype(np.float32)
+            if roi.mean() >= 0.005:
+                h_diff = float(np.var(np.diff(roi.mean(axis=1))))
+                v_diff = float(np.var(np.diff(roi.mean(axis=0))))
+                if v_diff / (h_diff + 1e-12) >= 3.0:
+                    rotated_detected = True
+    else:
+        # OCR이 없거나, 극소수이거나, 90도 회전으로 OCR이 깨진 페이지 -> 이미지 기반 정밀 판정
+        gray = render_gray(page, dpi=48, clip=im_r)
+        gh, gw = gray.shape
+        if gh >= 40 and gw >= 40:
+            spine_mask = detect_spine_columns_mask(gray)
+            dilated_spine = spine_mask.copy()
+            for shift in range(1, 5):
+                dilated_spine[shift:] |= spine_mask[:-shift]
+                dilated_spine[:-shift] |= spine_mask[shift:]
 
-    h_proj = roi.mean(axis=1)
-    v_proj = roi.mean(axis=0)
-    h_diff = float(np.var(np.diff(h_proj)))
-    v_diff = float(np.var(np.diff(v_proj)))
+            bin_img = (gray < 180).astype(np.float32)
+            bin_img[:, dilated_spine] = 0.0
+            roi = bin_img[int(gh * 0.08):int(gh * 0.92), int(gw * 0.08):int(gw * 0.92)]
 
-    ratio = v_diff / (h_diff + 1e-12)
-    if ratio < 4.0:
+            if roi.mean() >= 0.002:
+                h_proj = roi.mean(axis=1)
+                v_proj = roi.mean(axis=0)
+                h_diff = float(np.var(np.diff(h_proj)))
+                v_diff = float(np.var(np.diff(v_proj)))
+                ratio = v_diff / (h_diff + 1e-12)
+                v_peaks = count_line_peaks(v_proj)
+                h_peaks = count_line_peaks(h_proj)
+
+                col_sum = roi.sum(axis=0)
+                if col_sum.sum() > 0:
+                    cx_norm = 0.08 + 0.84 * float((np.arange(len(col_sum)) * col_sum).sum() / col_sum.sum()) / max(1, len(col_sum))
+                    text_cx = im_r.x0 + im_r.width * cx_norm
+
+                has_inner_v_spine = bool(spine_mask[int(gw * 0.06):int(gw * 0.94)].any())
+
+                # (a) 세로 본문 글줄이 4줄 이상 명확하게 서 있는 경우 (일반 90도 회전 본문 페이지)
+                #     단, 좌/우 안쪽에 세로 책등선이 있는 손가락+빈 페이지는 회전 오탐 방지
+                if not has_inner_v_spine and aspect >= 1.20 and ratio >= 2.2 and v_peaks >= 4 and v_peaks > h_peaks:
+                    rotated_detected = True
+                else:
+                    # (b) 챕터 표지/일러스트처럼 글줄이 적지만(1~3줄), 페이지 자체의 종횡비가
+                    #     단면 페이지의 90도 회전 비율(1 / ref_aspect)과 일치하고
+                    #     좌우 책등 세로선이 없으며 양면 스프레드도 아닌 경우!
+                    expected_rot_aspect = 1.0 / max(0.45, min(0.85, ref_aspect))
+                    is_rotated_aspect = (aspect >= max(1.30, expected_rot_aspect * 0.86))
+                    if is_rotated_aspect and not has_inner_v_spine:
+                        # 양면 스프레드가 아닌지 확인
+                        if detect_spread_split_x(page, im_r, ref_aspect, precomputed_lines=precomputed_lines) is None:
+                            # OCR이 깨졌거나 없으면서, 세로 글줄/그래픽 변동이 있거나 상하단에 가로 경계선이 있는 경우
+                            if is_garbled_ocr or tm.n_chars == 0:
+                                if ratio >= 0.8 or v_peaks >= 1:
+                                    rotated_detected = True
+
+    if not rotated_detected:
         return 0
 
     # 90도 회전 확정! 시계 90도(270) vs 반시계 90도(90) 결정:
@@ -240,7 +402,6 @@ def detect_90_rotation(
     fh, _ = full_gray.shape
     top_dark = float((full_gray[:max(1, int(fh * 0.08)), :] < 170).mean())
     bot_dark = float((full_gray[int(fh * 0.92):, :] < 170).mean())
-    text_cx = (tx0 + tx1) / 2.0
     if top_dark > bot_dark * 2.5 and top_dark > 0.05 and text_cx < im_r.x0 + im_r.width * 0.4:
         return 90
     return 270
@@ -482,15 +643,40 @@ def detect_spread_split_x(
                     return im_rect.x0 + (split_col / w) * im_rect.width
             return (gutter_lo + gutter_hi) / 2.0
 
-    # 텍스트가 거의 없는 순수 이미지 스프레드
+    # 텍스트가 거의 없는 순수 이미지 스프레드 (OCR 없는 윈도우 환경 포함)
     if aspect < max(1.22, ref_aspect * 1.85):
         return None
     gray = render_gray(page, dpi=48, clip=im_rect)
     h, w = gray.shape
-    roi = (gray[int(h * 0.1):int(h * 0.9), :] < 180)
-    left_ink = float(roi[:, :w // 2].mean())
-    right_ink = float(roi[:, w // 2:].mean())
-    if min(left_ink, right_ink) > 0.005:
+    spine_mask = detect_spine_columns_mask(gray)
+    bin_img = (gray < 180).astype(np.float32)
+    bin_img[:, spine_mask] = 0.0
+    roi = bin_img[int(h * 0.08):int(h * 0.92), :]
+    # 세로 글줄 성향이 강하면 회전 페이지이지 양면이 아님
+    h_diff = float(np.var(np.diff(roi.mean(axis=1))))
+    v_diff = float(np.var(np.diff(roi.mean(axis=0))))
+    if v_diff > h_diff * 1.5:
+        return None
+    # 좌·우 양쪽 반페이지 모두에 실제 가로 글줄(>= 4줄)과 뚜렷한 행 변동 에너지가 존재해야 진짜 양면 스프레드
+    # (손가락·책등이 한쪽에 찍힌 단면 가로 페이지를 양면으로 오분할하는 것을 방지)
+    left_roi = roi[:, int(w * 0.04):int(w * 0.46)]
+    right_roi = roi[:, int(w * 0.54):int(w * 0.96)]
+    left_hproj = left_roi.mean(axis=1)
+    right_hproj = right_roi.mean(axis=1)
+    left_peaks = count_line_peaks(left_hproj)
+    right_peaks = count_line_peaks(right_hproj)
+    left_hdiff = float(np.var(np.diff(left_hproj)))
+    right_hdiff = float(np.var(np.diff(right_hproj)))
+    min_hdiff = min(left_hdiff, right_hdiff)
+    max_hdiff = max(left_hdiff, right_hdiff, 1e-12)
+    if left_peaks >= 4 and right_peaks >= 4 and min_hdiff > 0.0005 and (min_hdiff / max_hdiff) >= 0.15:
+        # 중앙 40%~60%에서 제본선 또는 가장 비어있는 열 탐색
+        c0, c1 = int(w * 0.40), int(w * 0.60)
+        band = gray[int(h * 0.10):int(h * 0.90), c0:c1]
+        col_mean = band.mean(axis=0)
+        min_idx = int(np.argmin(col_mean))
+        if col_mean[min_idx] < np.median(col_mean) - 10:
+            return im_rect.x0 + ((c0 + min_idx) / w) * im_rect.width
         return mid_x
     return None
 
@@ -528,37 +714,60 @@ def find_clean_paper_rect(
     # 상하 5% 제외하여 상하 끝 테두리 영향을 배제하고 세로 책등선만 정밀 탐지
     mid_band = gray[int(h * 0.05):int(h * 0.95), :]
     col_dark = (mid_band < 165).mean(axis=0)
-    col_vdark = (mid_band < 120).mean(axis=0)
 
-    # 각 열에서 "세로로 연속된 어두운 선" 성격인지 확인:
-    # 상단 절반과 하단 절반 모두에서 어두운 픽셀이 상당량 존재하면 본문 글자/아이콘이 아니라 책등/테두리 세로선!
-    top_half_dark = (mid_band[:mid_band.shape[0] // 2, :] < 175).mean(axis=0)
-    bot_half_dark = (mid_band[mid_band.shape[0] // 2:, :] < 175).mean(axis=0)
-    is_spine_col = (
-        ((col_dark > 0.30) & (top_half_dark > 0.20) & (bot_half_dark > 0.20))
-        | (col_vdark > 0.25)
-    )
+    # 5등분 중 4구간 이상 길게 이어지는 진짜 책등/테두리 세로선만 판정 (본문 글줄 오인 방지)
+    is_spine_col = detect_spine_columns_mask(gray, dark_thresh=175)
 
     aspect = sub_rect.width / max(1.0, sub_rect.height)
     notes = []
 
-    # 텍스트가 있는 보호 영역 (절대 침범하면 안 되는 안전 구간)
+    # 텍스트(또는 OCR 없을 때는 이미지 잉크) 보호 영역 (절대 침범하면 안 되는 안전 구간)
     if tm.content_bbox is not None and tm.n_chars > 0:
         tx0_c = pt_to_col(tm.content_bbox[0])
         tx1_c = pt_to_col(tm.content_bbox[2])
         ty0_r = pt_to_row(tm.content_bbox[1])
         ty1_r = pt_to_row(tm.content_bbox[3])
-        # 소제목 왼쪽 교회 아이콘(약 30pt), 목차 검은 수평선 등 보호를 위해 기본 여유 설정
-        # 단, 책등 선 탐색 시에는 텍스트 왼쪽 10pt까지만 보호하고 그 밖의 긴 세로선만 자름
         protect_x0 = max(0, tx0_c - int(10 / sx))
         protect_x1 = min(w - 1, tx1_c + int(10 / sx))
         protect_y0 = max(0, ty0_r - int(10 / sy))
         protect_y1 = min(h - 1, ty1_r + int(10 / sy))
     else:
-        protect_x0 = int(w * 0.45)
-        protect_x1 = int(w * 0.55)
-        protect_y0 = int(h * 0.45)
-        protect_y1 = int(h * 0.55)
+        # OCR이 없는 순수 이미지 페이지: 책등 선을 제외한 실제 글줄 잉크 바운딩 박스를 보호
+        clean_bin = (gray < 175).astype(np.float32)
+        dilated_sp = is_spine_col.copy()
+        for sh in range(1, max(3, int(w * 0.015))):
+            dilated_sp[sh:] |= is_spine_col[:-sh]
+            dilated_sp[:-sh] |= is_spine_col[sh:]
+        clean_bin[:, dilated_sp] = 0.0
+        # 외곽 4% 제외
+        inner_bin = clean_bin[int(h * 0.04):int(h * 0.96), int(w * 0.04):int(w * 0.96)]
+        row_ink = inner_bin.mean(axis=1)
+        col_ink = inner_bin.mean(axis=0)
+        ink_rows = np.where(row_ink > 0.012)[0]
+        ink_cols = np.where(col_ink > 0.012)[0]
+        if len(ink_cols) > 10 and len(ink_rows) > 10:
+            # 책등 바깥쪽의 손가락 덩어리를 배제하기 위해 가장 큰 주 가로 클러스터(글줄 덩어리) 선택
+            # 간단한 gap 분할 (폭의 8% 이상 빈 공간이면 분리)
+            gap_c = max(8, int(w * 0.08))
+            splits = np.where(np.diff(ink_cols) > gap_c)[0] + 1
+            groups = np.split(ink_cols, splits)
+            # 각 그룹 중 가로 글줄(행 방향 변동)이 가장 풍부한 그룹을 본문으로 선택
+            best_g = max(
+                groups,
+                key=lambda g: (
+                    count_line_peaks(inner_bin[:, g[0]:g[-1] + 1].mean(axis=1)),
+                    float(inner_bin[:, g[0]:g[-1] + 1].sum()),
+                ),
+            )
+            protect_x0 = max(0, int(w * 0.04) + int(best_g[0]) - int(10 / sx))
+            protect_x1 = min(w - 1, int(w * 0.04) + int(best_g[-1]) + int(10 / sx))
+            protect_y0 = max(0, int(h * 0.04) + int(ink_rows[0]) - int(10 / sy))
+            protect_y1 = min(h - 1, int(h * 0.04) + int(ink_rows[-1]) + int(10 / sy))
+        else:
+            protect_x0 = int(w * 0.12)
+            protect_x1 = int(w * 0.88)
+            protect_y0 = int(h * 0.12)
+            protect_y1 = int(h * 0.88)
 
     left_c = 0
     right_c = w - 1
@@ -622,21 +831,25 @@ def find_clean_paper_rect(
                 notes.append(f"R-spine:{w - cut_c}/{w}")
 
     # 2) 만약 여전히 aspect가 비정상적으로 넓다면(예: 책등선이 희미해서 못 잡힌 손가락 페이지),
-    #    텍스트 위치를 기준으로 표준 종이 폭(sub_h * ref_aspect)에 맞춰 안전하게 트리밍
+    #    본문 텍스트가 충분하고(>= 80자, 정상 문장 줄) 자르려는 바깥쪽에 일러스트/그림이 없을 때만 트리밍
     cur_w = max(1, right_c - left_c)
     cur_aspect = (cur_w * sx) / max(1.0, sub_rect.height)
-    if cur_aspect > ref_aspect * 1.18 and tm.content_bbox is not None and tm.n_chars > 0:
+    avg_cpl = (tm.n_chars / max(1, tm.n_lines)) if tm.n_lines > 0 else 0.0
+    if (
+        cur_aspect > ref_aspect * 1.18
+        and tm.content_bbox is not None
+        and tm.n_chars >= 80
+        and avg_cpl >= 5.0
+    ):
         expected_w_c = int((sub_rect.height * ref_aspect) / sx)
         text_cx_c = (tx0_c + tx1_c) / 2.0
         cur_mid_c = (left_c + right_c) / 2.0
         if text_cx_c > cur_mid_c:
-            # 텍스트가 오른쪽 -> 왼쪽에 남은 여백/손가락 자르기
             new_left = min(protect_x0 - int(20 / sx), right_c - expected_w_c)
             if new_left > left_c:
                 left_c = new_left
                 notes.append("L-aspect-trim")
         else:
-            # 텍스트가 왼쪽 -> 오른쪽에 남은 여백/손가락 자르기
             new_right = max(protect_x1 + int(20 / sx), left_c + expected_w_c)
             if new_right < right_c:
                 right_c = new_right
@@ -1063,7 +1276,7 @@ def normalize_pdf(
         if (pno + 1) in rotate_overrides:
             rot = rotate_overrides[pno + 1]
         elif auto_rotate:
-            rot = detect_90_rotation(src_page, precomputed_lines=src_ocr_lines)
+            rot = detect_90_rotation(src_page, ref_aspect=ref_aspect, precomputed_lines=src_ocr_lines)
             if rot == 0 and orig_rect.height > orig_rect.width:
                 rot = detect_180_rotation(
                     src_page,
