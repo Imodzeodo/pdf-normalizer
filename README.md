@@ -12,13 +12,14 @@ vFlat 등 스마트폰·북스캔 PDF의 들쭉날쭉한 페이지 크기, 글�
   - OCR 결과를 분석 파이프라인에도 바로 투입하므로, **OCR이 전혀 없는 순수 이미지 PDF에서도 양면 분할·회전 교정·손가락 제거·글자 크기 통일이 똑같이 정밀하게 작동**
 - **출력 규격 통일**: A4 세로(`595.28 × 841.89 pt`), Letter, B5, A5 지원
 - **양면 자동 분할**: 펼쳐진 양면 스캔 페이지를 제본선 기준으로 2페이지 분할
-- **회전 자동 교정**: 90도 옆으로 누운 페이지 및 180도 거꾸로 뒤집힌 페이지 자동 정방향 회전
+- **회전 자동 교정**: 90도 옆으로 누운 페이지 및 180도 거꾸로 뒤집힌 페이지 자동 정방향 회전 (OCR이 없는 이미지 PDF는 Apple Vision이 알려주는 글줄 방향으로 판정)
 - **손가락·책 두께·검은 테두리 자동 제거**: 책등 세로 경계선 및 외곽 스캔 테두리 제거
+- **목차(책갈피) 유지**: 양면 분할·페이지 선택으로 바뀐 쪽 번호에 맞춰 자동으로 다시 연결
 - **본문 글자 크기(배율) 및 가로 정렬 통일**: 페이지마다 다른 촬영 배율을 본문 컬럼 폭 기준으로 통일 (표지·목차·판권·빈 페이지는 비율 왜곡 없이 종이 맞춤)
 
-## 설치 및 업그레이드 (macOS / Linux)
+## 설치 및 업그레이드
 
-### `uv` 사용 (권장)
+### macOS / Linux: `uv` 사용 (권장)
 
 ```bash
 # 최초 설치 (macOS에서는 Apple Vision 의존성까지 자동 설치)
@@ -33,6 +34,19 @@ uv tool upgrade pdf-normalizer
 ```bash
 pip3 install --upgrade git+https://github.com/Imodzeodo/pdf-normalizer.git
 ```
+
+### Windows
+
+Windows에는 Apple Vision이 없으므로 OCR은 [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki)를 사용합니다.
+
+1. `uv tool install git+https://github.com/Imodzeodo/pdf-normalizer.git`
+2. Tesseract 설치: UB Mannheim 설치 프로그램에서 **Additional language data → Korean** 체크
+   (이미 설치했다면 [kor.traineddata](https://github.com/tesseract-ocr/tessdata_fast/raw/main/kor.traineddata)를 `C:\Program Files\Tesseract-OCR\tessdata`에 복사)
+3. PATH 등록은 필요 없습니다. 기본 설치 위치(`C:\Program Files\Tesseract-OCR`)는 자동으로 찾고,
+   다른 곳에 설치했다면 환경변수 `TESSERACT_CMD`에 `tesseract.exe` 경로를 지정하세요.
+
+> Tesseract는 Apple Vision보다 느리고(쪽당 약 2~3초) 인식률이 낮습니다. 누운·뒤집힌 페이지는 가로형 페이지와
+> 인식 신뢰도가 낮은 페이지만 4방향으로 다시 인식해 판정합니다. Tesseract가 없으면 OCR 없이 나머지 정리만 수행합니다.
 
 ## 사용 방법
 
@@ -50,7 +64,7 @@ pdfnorm "스캔책.pdf" --ocr off
 # 출력 파일 경로 및 용지 지정
 pdfnorm "스캔책.pdf" -o "정리본.pdf" --page-size a4
 
-# 일부 페이지만 테스트
+# 일부 페이지만 테스트 ("5-"는 5쪽부터 끝까지)
 pdfnorm "스캔책.pdf" --pages "1,6,40-45,127" -o "테스트.pdf"
 
 # 특정 페이지 회전 수동 지정 (예: 6쪽 시계90도=270, 382쪽 180도)
@@ -64,7 +78,7 @@ pdfnorm "스캔책.pdf" --dry-run
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `-o, --output` | `<원본>_정리본.pdf` | 출력 PDF 경로 |
+| `-o, --output` | `<원본>_정리본.pdf` | 출력 PDF 경로 (원본과 같은 경로는 거부) |
 | `--page-size` | `a4` | 출력 용지 규격 (`a4`, `letter`, `b5`, `a5`) |
 | `--ocr` | `auto` | OCR 모드 (`auto`: 텍스트 없는 페이지만 OCR, `force`: 전체 재OCR, `off`: 끔) |
 | `--ocr-lang` | `ko-KR,en-US` | OCR 인식 언어 (쉼표 구분) |
@@ -75,8 +89,8 @@ pdfnorm "스캔책.pdf" --dry-run
 | `--normalize-scale` / `--no-normalize-scale` | 켜짐 | 본문 글자 크기(배율) 통일 |
 | `--margin-mm` | `8.0` | 최소 안전 여백 (mm) |
 | `--target-text-width-ratio` | `0.70` | 출력 용지 폭 대비 목표 본문 폭 비율 |
-| `--pages` | 전체 | 특정 페이지 범위만 처리 (예: `1,40-45`) |
-| `--rotate-pages` | 없음 | 특정 페이지 회전 수동 지정 (예: `6:270,382:180`) |
+| `--pages` | 전체 | 특정 페이지 범위만 처리 (예: `1,40-45`, `100-`) |
+| `--rotate-pages` | 없음 | 특정 페이지 회전 수동 지정 (예: `6:270,382:180`, 각도는 0/90/180/270) |
 | `--dry-run` | 꺼짐 | 파일 생성 없이 분석 계획만 출력 |
 | `--report` | 없음 | 상세 변환 리포트 JSON 저장 경로 |
 

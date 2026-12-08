@@ -32,9 +32,11 @@ import numpy as np
 import pymupdf
 
 from ocr_engine import (
+    detect_rotation_tesseract,
     embed_ocr_text_layer,
     get_ocr_backend,
     has_sufficient_ink,
+    ocr_lines_look_unreliable,
     run_ocr_on_page,
     transform_ocr_lines,
 )
@@ -48,6 +50,10 @@ PAGE_SIZES_PT = {
 }
 
 MM_TO_PT = 72.0 / 25.4
+
+
+class UserInputError(ValueError):
+    """잘못된 옵션·입력 파일 등 사용자에게 짧은 메시지로 알려야 하는 오류"""
 
 
 @dataclass
@@ -256,36 +262,55 @@ def detect_spine_columns_mask(gray: np.ndarray, dark_thresh: int = 175) -> np.nd
     return mask
 
 
-def detect_text_dir_rotation(page: pymupdf.Page) -> int:
-    """
-    PDF 자체 텍스트 레이어의 line['dir'] 방향 벡터로 90/180/270도 회전을 즉시 감지.
-    PyMuPDF show_pdf_page(..., rotate=rot) 기준: 270=시계90, 90=반시계90, 180=뒤집기.
-    """
+def _iter_line_dirs(
+    page: pymupdf.Page,
+    precomputed_lines: Optional[List[dict]] = None,
+):
+    """(글자 수, (dx, dy)) 쌍을 차례로 돌려줌. OCR 결과가 있으면 그 방향 정보를, 없으면 PDF 텍스트 레이어를 사용."""
+    if precomputed_lines is not None:
+        for ln in precomputed_lines:
+            d = ln.get("dir")
+            if d is not None:  # tesseract 결과에는 방향 정보가 없음
+                yield ln["n_chars"], d
+        return
     d = page.get_text("dict")
-    counts = {0: 0, 90: 0, 180: 0, 270: 0}
-    total = 0
     for b in d["blocks"]:
         if b["type"] != 0:
             continue
         for l in b["lines"]:
             txt = "".join(s["text"] for s in l["spans"]).strip()
-            n_ch = len(txt.replace(" ", ""))
-            if n_ch < 4:
-                continue
-            dx, dy = l["dir"]
-            if dx > 0.7:
-                counts[0] += n_ch
-            elif dx < -0.7:
-                counts[180] += n_ch
-            elif dy < -0.7:
-                # 텍스트가 아래->위로 향함 (반시계 90도 누워있음 -> 시계 90도 = 270 회전 필요)
-                counts[270] += n_ch
-            elif dy > 0.7:
-                # 텍스트가 위->아래로 향함 (시계 90도 누워있음 -> 반시계 90도 = 90 회전 필요)
-                counts[90] += n_ch
-            else:
-                continue
-            total += n_ch
+            yield len(txt.replace(" ", "")), l["dir"]
+
+
+def detect_text_dir_rotation(
+    page: pymupdf.Page,
+    precomputed_lines: Optional[List[dict]] = None,
+) -> int:
+    """
+    텍스트 줄 방향 벡터(dir)로 90/180/270도 회전을 즉시 감지.
+    - 기존 텍스트 레이어가 있으면 PyMuPDF line['dir']
+    - 이미지 전용 페이지는 Apple Vision OCR이 알려주는 글줄 방향(topLeft->topRight)
+      (Vision은 누운/뒤집힌 글자도 읽어내므로 OCR 없는 PDF에서도 회전을 정확히 판정)
+    PyMuPDF show_pdf_page(..., rotate=rot) 기준: 270=시계90, 90=반시계90, 180=뒤집기.
+    """
+    counts = {0: 0, 90: 0, 180: 0, 270: 0}
+    total = 0
+    for n_ch, (dx, dy) in _iter_line_dirs(page, precomputed_lines):
+        if n_ch < 4:
+            continue
+        if dx > 0.7:
+            counts[0] += n_ch
+        elif dx < -0.7:
+            counts[180] += n_ch
+        elif dy < -0.7:
+            # 텍스트가 아래->위로 향함 (반시계 90도 누워있음 -> 시계 90도 = 270 회전 필요)
+            counts[270] += n_ch
+        elif dy > 0.7:
+            # 텍스트가 위->아래로 향함 (시계 90도 누워있음 -> 반시계 90도 = 90 회전 필요)
+            counts[90] += n_ch
+        else:
+            continue
+        total += n_ch
     if total < 20:
         return 0
     best_rot, best_cnt = max(counts.items(), key=lambda kv: kv[1])
@@ -306,7 +331,7 @@ def detect_90_rotation(
     반환값은 PyMuPDF show_pdf_page()의 rotate 인자 (0, 90=반시계90, 180, 270=시계90).
     """
     # 1) PDF 자체 텍스트 방향 벡터(line['dir'])가 명확하면 가로/세로 무관 즉시 판정
-    dir_rot = detect_text_dir_rotation(page)
+    dir_rot = detect_text_dir_rotation(page, precomputed_lines)
     if dir_rot != 0:
         return dir_rot
 
@@ -799,7 +824,9 @@ def find_clean_paper_rect(
                 extra_idx = np.where(faint_spine[cut_c:extra_limit])[0]
                 if len(extra_idx) > 0:
                     cut_c = cut_c + int(extra_idx[-1]) + 2
-                    while cut_c < min(protect_x0, cut_c + int(w * 0.03)) and faint_dark[cut_c] > 0.08:
+                    # 한계값은 루프 전에 한 번만 계산 (루프 안에서 cut_c 기준으로 다시 계산하면 3% 제한이 무의미해짐)
+                    faint_limit = min(protect_x0, cut_c + int(w * 0.03))
+                    while cut_c < faint_limit and faint_dark[cut_c] > 0.08:
                         cut_c += 1
             if cut_c > left_c:
                 left_c = cut_c
@@ -824,7 +851,8 @@ def find_clean_paper_rect(
                 extra_idx = np.where(faint_spine[extra_start:cut_c])[0]
                 if len(extra_idx) > 0:
                     cut_c = extra_start + int(extra_idx[0]) - 2
-                    while cut_c > max(protect_x1, cut_c - int(w * 0.03)) and faint_dark[cut_c] > 0.08:
+                    faint_limit = max(protect_x1, cut_c - int(w * 0.03))
+                    while cut_c > faint_limit and faint_dark[cut_c] > 0.08:
                         cut_c -= 1
             if cut_c < right_c:
                 right_c = cut_c
@@ -1048,7 +1076,7 @@ def compute_placement(
 
 
 def parse_page_selection(spec: Optional[str], total: int) -> List[int]:
-    """'1,6,40-45,127' 같은 페이지 범위 문자열을 0-based 인덱스 리스트로 변환"""
+    """'1,6,40-45,127' 같은 페이지 범위 문자열을 0-based 인덱스 리스트로 변환 ('5-'=5쪽부터 끝까지, '-3'=처음부터 3쪽까지)"""
     if not spec:
         return list(range(total))
     indices = []
@@ -1056,15 +1084,24 @@ def parse_page_selection(spec: Optional[str], total: int) -> List[int]:
         part = part.strip()
         if not part:
             continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            lo = max(1, int(a))
-            hi = min(total, int(b))
-            indices.extend(range(lo - 1, hi))
-        else:
-            p = int(part)
-            if 1 <= p <= total:
-                indices.append(p - 1)
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                lo = int(a) if a.strip() else 1
+                hi = int(b) if b.strip() else total
+                if lo > hi:
+                    lo, hi = hi, lo
+                lo = max(1, lo)
+                hi = min(total, hi)
+                indices.extend(range(lo - 1, hi))
+            else:
+                p = int(part)
+                if 1 <= p <= total:
+                    indices.append(p - 1)
+        except ValueError:
+            raise UserInputError(f"--pages 형식이 잘못되었습니다: '{part}' (예: '1,6,40-45,127' 또는 '5-')") from None
+    if not indices:
+        raise UserInputError(f"--pages '{spec}'에 해당하는 페이지가 없습니다 (문서는 1~{total}쪽).")
     return sorted(set(indices))
 
 
@@ -1121,11 +1158,56 @@ def parse_rotate_overrides(spec: Optional[str]) -> dict:
         return result
     for item in spec.split(","):
         item = item.strip()
-        if not item or ":" not in item:
+        if not item:
             continue
-        p_str, deg_str = item.split(":", 1)
-        result[int(p_str.strip())] = int(deg_str.strip()) % 360
+        try:
+            p_str, deg_str = item.split(":", 1)
+            page_no = int(p_str.strip())
+            deg = int(deg_str.strip()) % 360
+        except ValueError:
+            raise UserInputError(f"--rotate-pages 형식이 잘못되었습니다: '{item}' (예: '6:270,382:180')") from None
+        if deg not in (0, 90, 180, 270):
+            raise UserInputError(f"--rotate-pages 각도는 0/90/180/270 중 하나여야 합니다: '{item}'")
+        result[page_no] = deg
     return result
+
+
+def copy_toc_remapped(
+    src_doc: pymupdf.Document,
+    out_doc: pymupdf.Document,
+    action_src_pages: Sequence[int],
+) -> int:
+    """
+    원본 목차를 출력 문서로 복사. 각 항목은 해당 원본 쪽에서 나온 첫 출력 쪽으로 연결하고,
+    --pages로 빠진 쪽을 가리키는 항목은 생략. 생략으로 계층이 건너뛰지 않도록 레벨을 보정.
+    반환: 복사된 항목 수
+    """
+    try:
+        toc = src_doc.get_toc(simple=True)
+    except Exception:
+        return 0
+    if not toc:
+        return 0
+    first_out: Dict[int, int] = {}
+    for out_idx, sp in enumerate(action_src_pages):
+        first_out.setdefault(sp, out_idx + 1)
+
+    new_toc = []
+    prev_level = 0
+    for item in toc:
+        level, title, page = item[0], item[1], item[2]
+        if page not in first_out:
+            continue
+        level = max(1, min(level, prev_level + 1))
+        new_toc.append([level, title, first_out[page]])
+        prev_level = level
+    if not new_toc:
+        return 0
+    try:
+        out_doc.set_toc(new_toc)
+    except Exception:
+        return 0
+    return len(new_toc)
 
 
 def normalize_pdf(
@@ -1157,9 +1239,26 @@ def normalize_pdf(
     if ocr_mode != "off" and ocr_backend is None and verbose:
         print("경고: 사용 가능한 OCR 엔진(Apple Vision 또는 tesseract)이 없어 OCR을 건너뜁니다.", file=sys.stderr)
 
+    if output_path is not None and not dry_run:
+        same_file = output_path.resolve() == input_path.resolve()
+        if not same_file and output_path.exists():
+            try:
+                same_file = os.path.samefile(output_path, input_path)
+            except OSError:
+                same_file = False
+        if same_file:
+            raise UserInputError("출력 경로가 입력 파일과 같습니다. 원본이 덮어써지지 않도록 다른 -o 경로를 지정하세요.")
+
     src_doc = pymupdf.open(str(input_path))
+    if src_doc.needs_pass:
+        src_doc.close()
+        raise UserInputError("암호가 걸린 PDF입니다. 암호를 해제한 사본으로 다시 실행하세요.")
     total_pages = len(src_doc)
-    selected_indices = parse_page_selection(pages_spec, total_pages)
+    try:
+        selected_indices = parse_page_selection(pages_spec, total_pages)
+    except UserInputError:
+        src_doc.close()
+        raise
 
     ocr_cache: Dict[int, List[dict]] = {}
 
@@ -1250,6 +1349,8 @@ def normalize_pdf(
         print(f"[2/3] 페이지별 회전·분할·크롭·배율 계산 중 ({len(selected_indices)}페이지 대상)...")
 
     actions: List[PageAction] = []
+    # actions[i]에 삽입할 OCR 라인과 그 라인 좌표계의 clip (Pass 3에서 재-OCR 없이 좌표만 변환해 재사용)
+    embed_sources: List[Optional[Tuple[List[dict], pymupdf.Rect]]] = []
     stats = {
         "rotated": 0,
         "split": 0,
@@ -1284,6 +1385,12 @@ def normalize_pdf(
                     footer_is_bottom,
                     precomputed_lines=src_ocr_lines,
                 )
+            # tesseract(윈도우·리눅스)는 글줄 방향 정보를 주지 않으므로, 가로형 페이지이거나
+            # 인식 신뢰도가 낮은 페이지(누움·뒤집힘 의심)는 4방향 인식 비교로 한 번 더 확인
+            if rot == 0 and ocr_backend == "tesseract" and src_ocr_lines:
+                im_chk = get_primary_image_rect(src_page)
+                if im_chk.width > im_chk.height * 1.05 or ocr_lines_look_unreliable(src_ocr_lines):
+                    rot = detect_rotation_tesseract(src_page, ocr_langs)
         else:
             rot = 0
 
@@ -1381,6 +1488,11 @@ def normalize_pdf(
                     strip_old_text=strip_old_text,
                 )
             )
+            embed_sources.append(
+                (work_ocr_lines, pymupdf.Rect(clip_work))
+                if needs_ocr_embed and work_ocr_lines is not None
+                else None
+            )
 
         if tmp_doc is not None:
             tmp_doc.close()
@@ -1436,7 +1548,7 @@ def normalize_pdf(
         print(f"[3/3] PDF 생성 중: {output_path}")
 
     out_doc = pymupdf.open()
-    for a in actions:
+    for a_idx, a in enumerate(actions):
         out_page = out_doc.new_page(width=out_w, height=out_h)
         src_clip_r = pymupdf.Rect(a.clip_rect)
         dest_r = pymupdf.Rect(a.dest_rect)
@@ -1457,19 +1569,26 @@ def normalize_pdf(
             )
 
         if a.ocr_embed and ocr_backend is not None:
-            pno = a.src_page - 1
-            if a.rotate == 0 and a.part == "full" and pno in ocr_cache:
-                mapped_lines = transform_ocr_lines(ocr_cache[pno], src_clip_r, dest_r)
+            src_info = embed_sources[a_idx]
+            if src_info is not None:
+                # Pass 2에서 이미 OCR한 결과(회전 페이지는 회전된 좌표계 기준)를 clip -> dest로 좌표 변환만 해서 삽입
+                ocr_lines, clip_work_r = src_info
+                mapped_lines = transform_ocr_lines(ocr_lines, clip_work_r, dest_r)
                 embed_ocr_text_layer(out_page, mapped_lines)
             else:
                 if has_sufficient_ink(out_page):
                     final_lines = run_ocr_on_page(out_page, dpi=ocr_dpi, langs=ocr_langs)
                     embed_ocr_text_layer(out_page, final_lines)
 
-    # 메타데이터 복사 (기존 목차/제목 유지)
+    # 메타데이터 복사 (제목·저자 등 유지)
     meta = dict(src_doc.metadata or {})
     meta["producer"] = "normalize_pdf.py (PyMuPDF)"
     out_doc.set_metadata(meta)
+
+    # 목차(책갈피) 복사: 양면 분할·페이지 선택으로 바뀐 쪽 번호에 맞춰 다시 연결
+    toc_count = copy_toc_remapped(src_doc, out_doc, [a.src_page for a in actions])
+    if verbose and toc_count:
+        print(f"      목차(책갈피) {toc_count}개 유지")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_doc.save(str(output_path), garbage=3, deflate=True)
@@ -1514,6 +1633,14 @@ def main():
     if output_path is None and not args.dry_run:
         output_path = args.input.with_name(f"{args.input.stem}_정리본.pdf")
 
+    try:
+        _run(args, output_path)
+    except UserInputError as e:
+        print(f"오류: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+def _run(args, output_path: Optional[Path]) -> None:
     normalize_pdf(
         input_path=args.input,
         output_path=output_path,
