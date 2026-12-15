@@ -15,6 +15,7 @@ color_filter.py — 스캔 페이지 이미지의 흑백 변환·회색조·컬�
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Iterable, Optional
 
 import numpy as np
@@ -196,6 +197,9 @@ def _process_image(doc: pymupdf.Document, xref: int, img_info: tuple, rect: pymu
     # 페이지 위 실제 해상도(dpi)
     long_pt = max(rect.width, rect.height)
     dpi = max(W, H) / max(1.0, long_pt / 72.0)
+    if long_pt > 1300:
+        # A3보다 큰 페이지 = 휴대폰 사진을 72dpi로 그대로 PDF로 만든 경우가 대부분 -> A4 크기 사진으로 보고 해상도 추정
+        dpi = max(dpi, max(W, H) / 11.69)
     block = max(3, int(round(dpi / 40.0)))
 
     if n == 3:
@@ -231,6 +235,7 @@ def _process_image(doc: pymupdf.Document, xref: int, img_info: tuple, rect: pymu
         thr = int(min(205, max(120, thr + 10)))  # 흐린 획이 끊기지 않도록 약간 밝은 쪽으로
         # 저해상도 스캔은 확대 후 이진화해야 글자 테두리가 계단처럼 깨지지 않음 (목표 약 300dpi, 최대 3배)
         factor = min(3.0, 300.0 / dpi) if dpi < 240 else 1.0
+        factor = min(factor, math.sqrt(40e6 / float(W * H)))  # 확대 결과는 최대 약 4000만 화소
         if factor > 1.05:
             Ho, Wo = int(round(H * factor)), int(round(W * factor))
             black = np.empty((Ho, Wo), dtype=bool)

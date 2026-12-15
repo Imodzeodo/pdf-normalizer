@@ -9,11 +9,13 @@ normalize_pdf.py — 스캔 도서(vFlat 등) PDF 페이지 크기·배율(글�
   4. 전체 페이지의 본문 글자 크기(확대/축소 비율) 및 가로 정렬 통일
   5. A4 세로 등 지정 규격으로 페이지 크기 완전 통일
   6. 원본 이미지 재압축 없이 무손실 변환 + 기존 OCR 텍스트 레이어 보존
+  7. 사진 파일(jpg·png·heic 등)·사진 폴더 입력: 사진 속 종이를 찾아 반듯하게 펴서 PDF로
 
 사용 예:
   python3 normalize_pdf.py input.pdf
   python3 normalize_pdf.py input.pdf -o output.pdf --page-size a4 --split-spreads
   python3 normalize_pdf.py input.pdf --dry-run
+  python3 normalize_pdf.py photo1.jpg photo2.jpg
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import numpy as np
 import pymupdf
 
 from color_filter import COLOR_MODE_LABELS, COLOR_MODES, apply_color_mode
+from photo_doc import IMAGE_EXTS, flatten_photo_pages, images_to_pdf
 from ocr_engine import (
     detect_rotation_tesseract,
     embed_ocr_text_layer,
@@ -675,15 +678,20 @@ def detect_spread_split_x(
     im_rect: pymupdf.Rect,
     ref_aspect: float,
     precomputed_lines: Optional[List[dict]] = None,
+    photo: bool = False,
 ) -> Optional[float]:
     """
     양면 스프레드 페이지인지 판별하고, 맞다면 분할 x좌표(페이지 좌표계)를 반환.
     아니면 None 반환.
+    photo=True: 사진에서 종이를 찾아 손가락까지 정리한 페이지. 가로가 조금만 길어도(>= 1.0) 후보로 보되,
+    보통 기준보다 좁으면 가운데 제본선 그림자가 뚜렷할 때만 분할 (2단 가로 문서를 자르지 않도록)
     """
     aspect = im_rect.width / max(1.0, im_rect.height)
     # 단면 가로 페이지(손가락 포함)는 보통 ~1.06-1.11, 양면 스프레드는 보통 >= 1.15
-    if aspect < max(1.13, ref_aspect * 1.70):
+    normal_gate = max(1.13, ref_aspect * 1.70)
+    if aspect < (1.0 if photo else normal_gate):
         return None
+    need_spine = aspect < normal_gate
 
     mid_x = (im_rect.x0 + im_rect.x1) / 2.0
     raw_lines = get_lines_for_page(page, im_rect, precomputed_lines)
@@ -736,10 +744,14 @@ def detect_spread_split_x(
                 if col_mean[min_idx] < np.median(col_mean) - 10:
                     split_col = c0 + min_idx
                     return im_rect.x0 + (split_col / w) * im_rect.width
+            if need_spine:
+                return None
             return (gutter_lo + gutter_hi) / 2.0
 
     # 텍스트가 거의 없는 순수 이미지 스프레드 (OCR 없는 윈도우 환경 포함)
-    if aspect < max(1.22, ref_aspect * 1.85):
+    if need_spine and not photo:
+        return None
+    if aspect < (1.0 if photo else max(1.22, ref_aspect * 1.85)):
         return None
     gray = render_gray(page, dpi=48, clip=im_rect)
     h, w = gray.shape
@@ -772,6 +784,8 @@ def detect_spread_split_x(
         min_idx = int(np.argmin(col_mean))
         if col_mean[min_idx] < np.median(col_mean) - 10:
             return im_rect.x0 + ((c0 + min_idx) / w) * im_rect.width
+        if need_spine or aspect < max(1.22, ref_aspect * 1.85):
+            return None
         return mid_x
     return None
 
@@ -1335,6 +1349,8 @@ def normalize_pdf(
     verbose: bool = True,
     color_mode: str = "original",
     layout: str = "normalize",
+    display_name: Optional[str] = None,
+    photo_pages: Optional[Sequence[int]] = None,
 ) -> List[PageAction]:
     if layout not in LAYOUT_MODES:
         raise UserInputError(f"--layout 값은 {', '.join(LAYOUT_MODES)} 중 하나여야 합니다: '{layout}'")
@@ -1373,6 +1389,12 @@ def normalize_pdf(
         src_doc.close()
         raise
 
+    # 휴대폰 사진을 그대로 PDF로 만든 페이지: 사진 속 종이를 찾아 반듯하게 펴고 배경(책상 등)을 잘라냄
+    if layout == "normalize" and crop_artifacts:
+        photo_set = set(photo_pages or ()) | set(flatten_photo_pages(src_doc, selected_indices, verbose=verbose))
+    else:
+        photo_set = set()
+
     ocr_cache: Dict[int, List[dict]] = {}
     # 맥(Apple Vision)이면 OCR 모드와 무관하게 이미지 글줄 방향으로 회전 판정 (쪽당 약 0.2초)
     vision_orient = auto_rotate and layout != "keep" and get_ocr_backend() == "apple-vision"
@@ -1399,7 +1421,7 @@ def normalize_pdf(
 
     if verbose:
         ocr_desc = f"{ocr_mode} ({ocr_backend})" if ocr_backend else "off"
-        print(f"[1/3] 문서 분석 중: {input_path.name} ({total_pages}p, OCR={ocr_desc})")
+        print(f"[1/3] 문서 분석 중: {display_name or input_path.name} ({total_pages}p, OCR={ocr_desc})")
 
     # --- Pass 1: 세로 페이지 샘플링으로 기준 종횡비(ref_aspect), 본문/종이 비율, 쪽번호 위치 산출 ---
     portrait_aspects = []
@@ -1625,8 +1647,11 @@ def normalize_pdf(
 
         # (2) 양면 스프레드 감지 및 분할
         split_x = None
-        if split_spreads and not cover_flag and rot == 0:
-            split_x = detect_spread_split_x(work_page, work_im_rect, ref_aspect, precomputed_lines=work_ocr_lines)
+        is_photo = pno in photo_set
+        if split_spreads and ((not cover_flag and rot == 0) or is_photo):
+            split_x = detect_spread_split_x(
+                work_page, work_im_rect, ref_aspect, precomputed_lines=work_ocr_lines, photo=is_photo
+            )
 
         if split_x is not None:
             stats["split"] += 1
@@ -1921,10 +1946,17 @@ def ask_ocr_mode(input_path: Path, pages_spec: Optional[str]) -> str:
     return _ask_menu(f"OCR(글자 인식) 방식을 선택하세요:  [{info}]", rows)
 
 
-def ask_layout_mode() -> str:
+def ask_layout_mode(photos: bool = False) -> str:
     """실행할 때 페이지 배치(자르기·확대) 방식을 고르게 함"""
     # 맥은 모든 페이지의 방향을 Apple Vision으로 확인 (쪽당 약 0.2초)
     t = "쪽당 +0.2초" if get_ocr_backend() == "apple-vision" else ""
+    if photos:
+        rows = [
+            ("normalize", "전체 정리", "장당 +1~2초", "종이만 찾아 반듯하게 펴기(꽉 차게·기울여 찍어도 글줄 기준으로)·손가락/책상 지우기·펼친 책은 휘어짐 펴고 두 쪽으로 나누기"),
+            ("rotate", "회전만 바로잡기", t, "누운·뒤집힌 사진만 세우고, 사진은 자르지 않음"),
+            ("keep", "그대로 두기", "추가 시간 없음" if t else "", "사진 그대로 PDF로 묶고 OCR·색상 처리만"),
+        ]
+        return _ask_menu("페이지 배치 방식을 선택하세요:", rows)
     rows = [
         ("normalize", "전체 정리", t, "회전·양면 분할·손가락/책등 자르기·글자 크기 통일·A4 등 용지 통일"),
         ("rotate", "회전만 바로잡기", t, "누운·뒤집힌 페이지만 세우고, 크기·여백·배율은 원본 그대로"),
@@ -1954,7 +1986,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="스캔 PDF의 페이지 크기·글자 크기(배율)·여백을 통일하고 양면/회전/손가락을 자동 보정합니다."
     )
-    parser.add_argument("input", type=Path, help="입력 PDF 파일 경로")
+    parser.add_argument(
+        "input", type=Path, nargs="+",
+        help="입력 PDF 파일 경로, 또는 사진 파일(jpg·png·heic 등) 여러 개나 사진이 든 폴더 (사진은 한 PDF로 묶음)",
+    )
     parser.add_argument("-o", "--output", type=Path, default=None, help="출력 PDF 파일 경로 (기본: <원본>_정리본.pdf)")
     parser.add_argument("--page-size", choices=list(PAGE_SIZES_PT.keys()), default="a4", help="출력 용지 규격 (기본: a4)")
     parser.add_argument("--split-spreads", action=argparse.BooleanOptionalAction, default=True, help="양면 페이지 자동 분할 (기본: 켜짐)")
@@ -1992,35 +2027,103 @@ def main():
     parser.add_argument("-q", "--quiet", action="store_true", help="진행 로그 숨김")
 
     args = parser.parse_args()
-    if not args.input.exists():
-        print(f"오류: 입력 파일을 찾을 수 없습니다: {args.input}", file=sys.stderr)
+    try:
+        images, base = resolve_inputs(args.input)
+        if args.output is not None and any(args.output.resolve() == im.resolve() for im in images):
+            raise UserInputError("출력 경로가 입력 사진과 같습니다. 다른 -o 경로를 지정하세요.")
+    except UserInputError as e:
+        print(f"오류: {e}", file=sys.stderr)
         sys.exit(1)
 
     # 옵션으로 지정하지 않은 항목은, 터미널에서 직접 실행했으면 메뉴로 묻고 스크립트·파이프 실행이면 기본값
     interactive = sys.stdin.isatty() and not args.dry_run
     if args.layout is None:
-        args.layout = ask_layout_mode() if interactive else "normalize"
-    if args.ocr is None:
-        args.ocr = ask_ocr_mode(args.input, args.pages) if interactive else "auto"
-    if args.color is None:
-        args.color = ask_color_mode() if interactive else "original"
+        args.layout = ask_layout_mode(photos=bool(images)) if interactive else "normalize"
 
-    output_path = args.output
-    if output_path is None and not args.dry_run:
-        suffix = {"normalize": "_정리본", "rotate": "_회전보정", "keep": "_원본크기"}[args.layout]
-        suffix += {"original": "", "bw": "_흑백", "enhance": "_보정", "gray": "_회색"}[args.color]
-        output_path = args.input.with_name(f"{args.input.stem}{suffix}.pdf")
+    tmp_dir = None
+    display_name = None
+    if images:
+        # 사진은 임시 PDF로 묶어서 처리 (전체 정리 모드면 사진 속 종이를 찾아 반듯하게 폄)
+        import tempfile
+        tmp_dir = tempfile.mkdtemp(prefix="pdfnorm_")
+        tmp_pdf = Path(tmp_dir) / "photos.pdf"
+        if not args.quiet:
+            print(f"사진 {len(images)}장을 PDF로 묶는 중...")
+        try:
+            doc, args.photo_pages = images_to_pdf(images, detect_paper=(args.layout == "normalize" and args.crop_artifacts), verbose=not args.quiet)
+        except Exception as e:
+            print(f"오류: 사진을 열 수 없습니다: {e}", file=sys.stderr)
+            sys.exit(1)
+        doc.save(str(tmp_pdf))
+        doc.close()
+        args.source = tmp_pdf
+        display_name = images[0].name if len(images) == 1 else f"{images[0].name} 외 {len(images) - 1}장"
+    else:
+        args.source = base
+        args.photo_pages = []
 
     try:
-        _run(args, output_path)
+        if args.ocr is None:
+            args.ocr = ask_ocr_mode(args.source, args.pages) if interactive else "auto"
+        if args.color is None:
+            args.color = ask_color_mode() if interactive else "original"
+
+        output_path = args.output
+        if output_path is None and not args.dry_run:
+            suffix = {"normalize": "_정리본", "rotate": "_회전보정", "keep": "_원본크기"}[args.layout]
+            suffix += {"original": "", "bw": "_흑백", "enhance": "_보정", "gray": "_회색"}[args.color]
+            stem = base.name if base.is_dir() else base.stem
+            if images and not base.is_dir() and len(images) > 1:
+                stem += f"_외{len(images) - 1}장"
+            output_path = base.with_name(f"{stem}{suffix}.pdf")
+
+        _run(args, output_path, display_name)
     except UserInputError as e:
         print(f"오류: {e}", file=sys.stderr)
         sys.exit(2)
+    finally:
+        if tmp_dir:
+            import shutil
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _run(args, output_path: Optional[Path]) -> None:
+def _natural_key(p: Path):
+    import re
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
+
+
+def resolve_inputs(paths: Sequence[Path]) -> Tuple[List[Path], Path]:
+    """
+    입력 경로 정리. 반환: (사진 목록, 기준 경로)
+    - PDF 하나: ([], pdf경로)
+    - 사진 여러 장: (사진들, 첫 사진)
+    - 폴더: (폴더 안 사진들을 이름 순으로, 폴더)
+    """
+    for p in paths:
+        if not p.exists():
+            raise UserInputError(f"입력 파일을 찾을 수 없습니다: {p}")
+    if len(paths) == 1 and paths[0].is_dir():
+        folder = paths[0]
+        imgs = sorted((f for f in folder.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS and not f.name.startswith(".")), key=_natural_key)
+        if not imgs:
+            raise UserInputError(f"폴더에 사진 파일(jpg·png·heic 등)이 없습니다: {folder}")
+        return imgs, folder
+    pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
+    if pdfs:
+        if len(paths) > 1:
+            raise UserInputError("PDF는 한 번에 하나만 넣을 수 있습니다. (사진은 여러 장을 함께 넣을 수 있음)")
+        return [], paths[0]
+    bad = [p for p in paths if p.is_dir() or p.suffix.lower() not in IMAGE_EXTS]
+    if bad:
+        raise UserInputError(f"PDF나 사진 파일이 아닙니다: {bad[0]}")
+    return list(paths), paths[0]
+
+
+
+
+def _run(args, output_path: Optional[Path], display_name: Optional[str] = None) -> None:
     normalize_pdf(
-        input_path=args.input,
+        input_path=args.source,
         output_path=output_path,
         page_size=args.page_size,
         split_spreads=args.split_spreads,
@@ -2039,6 +2142,8 @@ def _run(args, output_path: Optional[Path]) -> None:
         verbose=not args.quiet,
         color_mode=args.color,
         layout=args.layout,
+        display_name=display_name,
+        photo_pages=args.photo_pages,
     )
 
 
