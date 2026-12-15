@@ -168,6 +168,13 @@ def detect_180_rotation(
     if not footer_is_bottom:
         return 0
 
+    # 글줄 방향 정보(Apple Vision 결과 또는 기존 텍스트 레이어)가 충분하면 그것만 믿음:
+    # Vision은 뒤집힌 글자도 읽고 방향을 (-1, 0)으로 알려주므로, 대부분 바로 읽히는 페이지는 뒤집힌 게 아님.
+    # (아래 쪽번호 위치 규칙은 표지처럼 위에 숫자 줄이 있고 아래에 쪽번호가 없는 페이지를 뒤집는 오판이 있었음)
+    counts, total = text_dir_counts(page, precomputed_lines)
+    if total >= 20:
+        return 180 if counts[180] / total >= 0.60 else 0
+
     raw_lines = get_lines_for_page(page, im_rect, precomputed_lines)
     if len(raw_lines) < 5:
         return 0
@@ -183,6 +190,9 @@ def detect_180_rotation(
     ]
 
     if not top_lines or not mid_lines:
+        return 0
+    # 본문이 꽉 찬 페이지에만 적용 (표지·속표지·장 표지처럼 글이 적은 페이지는 판단 근거 부족)
+    if sum(ln["n_chars"] for ln in mid_lines) < 150 or len(mid_lines) < 6:
         return 0
 
     has_top_folio = any(
@@ -303,6 +313,25 @@ def detect_text_dir_rotation(
       (Vision은 누운/뒤집힌 글자도 읽어내므로 OCR 없는 PDF에서도 회전을 정확히 판정)
     PyMuPDF show_pdf_page(..., rotate=rot) 기준: 270=시계90, 90=반시계90, 180=뒤집기.
     """
+    counts, total = text_dir_counts(page, precomputed_lines)
+    if total < 20:
+        return 0
+    best_rot, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    if best_rot == 0 or best_cnt / total < 0.60:
+        return 0
+    if best_rot in (90, 270):
+        # 세로형 페이지를 눕히는 판정은 본문이 충분할 때만 (표지·속표지의 세로쓰기 제목 오판 방지)
+        r = page.rect
+        if r.height >= r.width and best_cnt < 150:
+            return 0
+    return best_rot
+
+
+def text_dir_counts(
+    page: pymupdf.Page,
+    precomputed_lines: Optional[List[dict]] = None,
+) -> Tuple[Dict[int, int], int]:
+    """글줄 방향별 글자 수 집계 ({필요한 회전각: 글자 수}, 합계). 4글자 미만 줄은 제외."""
     counts = {0: 0, 90: 0, 180: 0, 270: 0}
     total = 0
     for n_ch, (dx, dy) in _iter_line_dirs(page, precomputed_lines):
@@ -321,12 +350,7 @@ def detect_text_dir_rotation(
         else:
             continue
         total += n_ch
-    if total < 20:
-        return 0
-    best_rot, best_cnt = max(counts.items(), key=lambda kv: kv[1])
-    if best_rot != 0 and best_cnt / total >= 0.60:
-        return best_rot
-    return 0
+    return counts, total
 
 
 def detect_90_rotation(
