@@ -23,6 +23,7 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp",
 
 _DETECT_SIDE = 480        # 종이 찾기용 축소 이미지 긴 변(px)
 _JPEG_QUALITY = 90
+_UPSCALE_TARGET = 2400.0  # 저해상도 사진은 긴 변이 이 정도가 되도록 키워서 처리 (최대 2배)
 _STRIP = 256              # 펴기(원근 변환) 때 한 번에 처리하는 행 수
 
 
@@ -405,6 +406,158 @@ def detect_paper_quad(rgb: np.ndarray) -> Optional[np.ndarray]:
     return quad
 
 
+# ---------------------------------------------------------------- 경계선으로 종이 찾기 (흰 책상 위 흰 책)
+
+_HOUGH_NTH = 720
+
+
+def _edge_points(rgb: np.ndarray):
+    """가는 밝기 경계 점(방향 극대)과 밝아지는 쪽 각도"""
+    h, w = rgb.shape[:2]
+    a = rgb.astype(np.float32)
+    g = _box_mean(a.mean(axis=2), 1)
+    gx = np.zeros_like(g); gy = np.zeros_like(g)
+    gx[:, 1:-1] = (g[:, 2:] - g[:, :-2]) * 0.5
+    gy[1:-1] = (g[2:] - g[:-2]) * 0.5
+    mag = np.hypot(gx, gy)
+    ang = np.arctan2(gy, gx)
+    q = (np.round(ang / (np.pi / 4)).astype(int)) % 4
+    keep = mag > 2.5
+    for k, (dy, dx) in {0: (0, 1), 1: (1, 1), 2: (1, 0), 3: (1, -1)}.items():
+        m = q == k
+        fwd = np.roll(np.roll(mag, -dy, 0), -dx, 1)
+        bwd = np.roll(np.roll(mag, dy, 0), dx, 1)
+        keep &= ~m | ((mag >= fwd) & (mag >= bwd))
+    keep[:3] = keep[-3:] = False; keep[:, :3] = keep[:, -3:] = False
+    ey, ex = np.nonzero(keep)
+    return ex.astype(np.float64), ey.astype(np.float64), ang[ey, ex]
+
+
+def _ink_xy(rgb: np.ndarray):
+    """주변 종이보다 30% 넘게 어두운 점(글자) 좌표"""
+    h, w = rgb.shape[:2]
+    v = rgb.astype(np.float32).max(axis=2)
+    r = max(2, int(round(max(h, w) * 0.015)))
+    bg = _box_mean(_max_filter(v, r), r * 2)
+    ink = (bg - v) / np.maximum(bg, 1.0) > 0.3
+    ink[:3] = ink[-3:] = False; ink[:, :3] = ink[:, -3:] = False
+    iy, ix = np.nonzero(ink)
+    return ix.astype(np.float64), iy.astype(np.float64)
+
+
+def _clip_len(th, rho, box):
+    """선 x cos + y sin = rho 가 box(x0,y0,x1,y1) 안에 걸친 길이"""
+    x0, y0, x1, y1 = box
+    c, s = math.cos(th), math.sin(th)
+    pts = []
+    for (ax, ay, bx, by) in ((x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)):
+        d0 = ax * c + ay * s - rho; d1 = bx * c + by * s - rho
+        if d0 * d1 <= 0 and d0 != d1:
+            t = d0 / (d0 - d1)
+            pts.append((ax + t * (bx - ax), ay + t * (by - ay)))
+    if len(pts) < 2:
+        return 0.0
+    return max(math.hypot(p[0] - q[0], p[1] - q[1]) for p in pts for q in pts)
+
+
+def _best_edge_line(ex, ey, eth, ix, iy, box, od, dim):
+    """box 안의 경계점으로 '바깥 방향 법선이 od 근처'인 가장 뚜렷한 직선 (바깥쪽에 글자가 없어야 함)"""
+    x0, y0, x1, y1 = box
+    m = (ex >= x0) & (ex < x1) & (ey >= y0) & (ey < y1)
+    ex, ey, eth = ex[m], ey[m], eth[m]
+    mi = (ix >= x0) & (ix < x1) & (iy >= y0) & (iy < y1)
+    ix, iy = ix[mi], iy[mi]
+    if len(ex) < 20:
+        return None
+    thetas = np.arange(_HOUGH_NTH) * (2 * np.pi / _HOUGH_NTH)
+    best = None
+    for flip in (0.0, np.pi):
+        center = od + flip
+        dd = (eth - center + np.pi) % (2 * np.pi) - np.pi
+        sel = np.abs(dd) < math.radians(33)
+        if sel.sum() < 20:
+            continue
+        sx, sy, st = ex[sel], ey[sel], eth[sel]
+        diag = int(math.hypot(x1, y1)) + 2
+        acc = np.zeros((_HOUGH_NTH, 2 * diag + 1), np.int32)
+        base = np.round(st / (2 * np.pi / _HOUGH_NTH)).astype(int)
+        for off in range(-6, 7):
+            ti = (base + off) % _HOUGH_NTH
+            rho = np.round(sx * np.cos(thetas[ti]) + sy * np.sin(thetas[ti])).astype(int) + diag
+            np.add.at(acc, (ti, rho), 1)
+        for fi in np.argsort(acc, axis=None)[::-1][:40]:
+            ti, ri = np.unravel_index(fi, acc.shape)
+            votes = acc[ti, ri]
+            if votes < 0.1 * dim:
+                break
+            th = thetas[ti]; rho = ri - diag
+            L = _clip_len(th, rho, box)
+            if L < 0.2 * dim:
+                continue
+            support = votes / L
+            if support < 0.2:
+                continue
+            c, s = math.cos(th), math.sin(th)
+            sign_out = 1.0 if math.cos(th - od) > 0 else -1.0
+            if len(ix) and ((ix * c + iy * s - rho) * sign_out > 2.0).mean() > 0.01:
+                continue
+            if best is None or votes > best[0]:
+                best = (votes, th, rho, support)
+    return best
+
+
+def _to_line(th, rho):
+    c, s = math.cos(th), math.sin(th)
+    return (np.array([rho * c, rho * s]), np.array([-s, c]))
+
+
+def detect_paper_quad_edges(rgb: np.ndarray) -> Optional[np.ndarray]:
+    """
+    종이와 책상 색이 거의 같아(흰 책상 위 흰 책) 색으로 종이를 못 찾을 때, 밝기가 바뀌는 곧은 경계선으로 찾음.
+    위·아래·왼·오른 변을 반쪽씩 따로 찾아(펼친 책은 제본선에서 꺾임) 바깥 네 모서리를 이음.
+    못 찾은 변은 사진 테두리. 두 변 이상 찾아야 함.
+    """
+    h, w = rgb.shape[:2]
+    ex, ey, eth = _edge_points(rgb)
+    ix, iy = _ink_xy(rgb)
+    if len(ix) < 200:
+        return None
+    hw, hh = w / 2.0, h / 2.0
+    od = {"top": -np.pi / 2, "bottom": np.pi / 2, "left": np.pi, "right": 0.0}
+    boxes = {
+        ("top", 0): (0, 0, hw, hh), ("top", 1): (hw, 0, w, hh),
+        ("bottom", 0): (0, hh, hw, h), ("bottom", 1): (hw, hh, w, h),
+        ("left", 0): (0, 0, hw, hh), ("left", 1): (0, hh, hw, h),
+        ("right", 0): (hw, 0, w, hh), ("right", 1): (hw, hh, w, h),
+    }
+    found = {}
+    for key, box in boxes.items():
+        dim = (box[2] - box[0]) if key[0] in ("top", "bottom") else (box[3] - box[1])
+        b = _best_edge_line(ex, ey, eth, ix, iy, box, od[key[0]], dim)
+        if b is not None:
+            found[key] = b
+    frame = {"top": _to_line(-np.pi / 2, 0.0), "bottom": _to_line(np.pi / 2, float(h)),
+             "left": _to_line(np.pi, 0.0), "right": _to_line(0.0, float(w))}
+    nsides = len({k[0] for k in found})
+    if nsides < 2:
+        return None
+
+    def line(side, half):
+        b = found.get((side, half)) or found.get((side, 1 - half))
+        return frame[side] if b is None else _to_line(b[1], b[2])
+
+    cs = [_intersect(line("left", 0), line("top", 0)), _intersect(line("top", 1), line("right", 0)),
+          _intersect(line("right", 1), line("bottom", 1)), _intersect(line("bottom", 0), line("left", 1))]
+    if any(c is None for c in cs):
+        return None
+    q = np.array(cs)
+    if not _quad_angles_ok(q):
+        return None
+    if _poly_area(q) < 0.25 * w * h:
+        return None
+    return q
+
+
 # ---------------------------------------------------------------- 펴기 (원근 변환)
 
 def _homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
@@ -417,8 +570,15 @@ def _homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return np.append(hvec, 1.0).reshape(3, 3)
 
 
-def _warp(img: np.ndarray, quad: np.ndarray, out_w: int, out_h: int, fill=None) -> np.ndarray:
-    """img(H,W,C uint8)의 quad 영역을 out_w x out_h 직사각형으로 펴서 반환 (양선형 보간)"""
+def _cubic_weights(t: np.ndarray) -> List[np.ndarray]:
+    """Catmull-Rom 3차 보간 가중치 (이웃 4점: -1, 0, 1, 2)"""
+    t2, t3 = t * t, t * t * t
+    return [(-t3 + 2 * t2 - t) * 0.5, (3 * t3 - 5 * t2 + 2) * 0.5,
+            (-3 * t3 + 4 * t2 + t) * 0.5, (t3 - t2) * 0.5]
+
+
+def _warp(img: np.ndarray, quad: np.ndarray, out_w: int, out_h: int, fill=None, cubic: bool = False) -> np.ndarray:
+    """img(H,W,C uint8)의 quad 영역을 out_w x out_h 직사각형으로 펴서 반환 (양선형, cubic이면 3차 보간)"""
     H, W, C = img.shape
     dst = np.array([[0, 0], [out_w, 0], [out_w, out_h], [0, out_h]], dtype=np.float64)
     M = _homography(quad, dst)
@@ -435,15 +595,29 @@ def _warp(img: np.ndarray, quad: np.ndarray, out_w: int, out_h: int, fill=None) 
         sy = (Y / Z - 0.5).astype(np.float32)
         x0 = np.floor(sx)
         y0 = np.floor(sy)
-        fx = (sx - x0)[:, :, None]
-        fy = (sy - y0)[:, :, None]
-        x0 = np.clip(x0.astype(np.int64), 0, W - 1)
-        y0 = np.clip(y0.astype(np.int64), 0, H - 1)
-        x1 = np.minimum(x0 + 1, W - 1)
-        y1 = np.minimum(y0 + 1, H - 1)
-        top = src[y0, x0] * (1 - fx) + src[y0, x1] * fx
-        bot = src[y1, x0] * (1 - fx) + src[y1, x1] * fx
-        out[r0:r1] = np.clip(top * (1 - fy) + bot * fy + 0.5, 0, 255).astype(np.uint8)
+        if cubic:
+            # 확대할 때 양선형보다 덜 흐려짐 (글자 테두리가 또렷하게)
+            wx = _cubic_weights((sx - x0)[:, :, None])
+            wy = _cubic_weights((sy - y0)[:, :, None])
+            xi = x0.astype(np.int64); yi = y0.astype(np.int64)
+            acc = np.zeros(sx.shape + (C,), np.float32)
+            for j in range(4):
+                yy = np.clip(yi + j - 1, 0, H - 1)
+                row = np.zeros_like(acc)
+                for i in range(4):
+                    row += src[yy, np.clip(xi + i - 1, 0, W - 1)] * wx[i]
+                acc += row * wy[j]
+            out[r0:r1] = np.clip(acc + 0.5, 0, 255).astype(np.uint8)
+        else:
+            fx = (sx - x0)[:, :, None]
+            fy = (sy - y0)[:, :, None]
+            x0 = np.clip(x0.astype(np.int64), 0, W - 1)
+            y0 = np.clip(y0.astype(np.int64), 0, H - 1)
+            x1 = np.minimum(x0 + 1, W - 1)
+            y1 = np.minimum(y0 + 1, H - 1)
+            top = src[y0, x0] * (1 - fx) + src[y0, x1] * fx
+            bot = src[y1, x0] * (1 - fx) + src[y1, x1] * fx
+            out[r0:r1] = np.clip(top * (1 - fy) + bot * fy + 0.5, 0, 255).astype(np.uint8)
         if fill is not None:
             outside = (sx < -0.5) | (sx > W - 0.5) | (sy < -0.5) | (sy > H - 0.5)
             if outside.any():
@@ -458,13 +632,23 @@ def _pixmap_to_array(pix: pymupdf.Pixmap) -> np.ndarray:
 
 def find_paper_in_page(page: pymupdf.Page) -> Optional[np.ndarray]:
     """페이지(사진 한 장)에서 종이 모서리를 페이지 좌표(pt)로 반환"""
+    return _find_paper(page)[0]
+
+
+def _find_paper(page: pymupdf.Page) -> Tuple[Optional[np.ndarray], bool]:
+    """(종이 모서리(pt) 또는 None, 색이 아니라 경계선으로 찾았는지)"""
     r = page.rect
     zoom = _DETECT_SIDE / max(r.width, r.height)
     pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False)
-    quad = detect_paper_quad(_pixmap_to_array(pix))
+    rgb = _pixmap_to_array(pix)
+    quad = detect_paper_quad(rgb)
+    by_edges = False
     if quad is None:
-        return None
-    return quad / zoom + np.array([r.x0, r.y0])
+        quad = detect_paper_quad_edges(rgb)
+        by_edges = quad is not None
+    if quad is None:
+        return None, False
+    return quad / zoom + np.array([r.x0, r.y0]), by_edges
 
 
 def _render_page_array(page: pymupdf.Page) -> Tuple[np.ndarray, float]:
@@ -489,10 +673,16 @@ def _warp_quad(img: np.ndarray, q: np.ndarray, max_side_px: int = 4200) -> np.nd
     left = np.hypot(*(q[3] - q[0])); right = np.hypot(*(q[2] - q[1]))
     out_w = max(top, bottom)
     out_h = max(left, right)
-    s = min(1.0, max_side_px / max(out_w, out_h))
+    # 해상도가 낮은 사진(메신저로 줄어든 사진 등)은 처음 펼 때 키워 둠: 뒤의 휘어짐·글줄 보정에서 덜 흐려짐
+    s = min(_upscale_factor(out_w, out_h), max_side_px / max(out_w, out_h))
     out_w = max(16, int(round(out_w * s)))
     out_h = max(16, int(round(out_h * s)))
-    return np.ascontiguousarray(_warp(img, q, out_w, out_h))
+    return np.ascontiguousarray(_warp(img, q, out_w, out_h, cubic=True))
+
+
+def _upscale_factor(w: float, h: float) -> float:
+    """긴 변이 2400px보다 작으면 최대 2배까지 키울 배율"""
+    return float(min(2.0, max(1.0, _UPSCALE_TARGET / max(w, h, 1.0))))
 
 
 def _encode_jpeg(arr: np.ndarray) -> bytes:
@@ -924,16 +1114,23 @@ def estimate_text_quad(arr: np.ndarray) -> Optional[Tuple[np.ndarray, Tuple[floa
     return quad * f, (tw * f, th * f, 0.0, 0.0), f, paper
 
 
-def rectify_by_text(arr: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+def rectify_by_text(arr: np.ndarray, max_tilt: float = 90.0, upscale: float = 1.0) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """
     테두리가 안 보이게 꽉 차게(또는 비스듬히) 찍은 평평한 인쇄물을, 글줄·문단 끝선으로 원근을 재서
     똑바로 위에서 찍은 것처럼 폄. 사진 밖이라 비게 되는 곳은 종이색. 거의 똑바르면 None.
+    max_tilt: 글자 영역 네 변이 가로·세로에서 이 각도(도)보다 많이 틀어졌다고 나오면 믿지 않음.
     반환: (펴진 배열, 사진 밖이라 종이색으로 채운 곳 표시)
     """
     est = estimate_text_quad(arr)
     if est is None:
         return None
     quad, (tw, th, _, _), f, paper = est
+    for k in range(4):
+        d = quad[(k + 1) % 4] - quad[k]
+        a = math.degrees(math.atan2(d[1], d[0])) % 90.0
+        if min(a, 90.0 - a) > max_tilt:
+            return None
+    tw, th = tw * upscale, th * upscale
     H, W = arr.shape[:2]
     rect = np.array([[0, 0], [tw, 0], [tw, th], [0, th]], dtype=np.float64)
     M = _homography(quad, rect)                 # 펴진 좌표 -> 원본 좌표
@@ -943,9 +1140,9 @@ def rectify_by_text(arr: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     tc = hc[:, :2] / hc[:, 2:3]
     # 거의 똑바르면(사진 모서리가 2px 이내로만 움직임) 손대지 않음
     rect_ident = np.array([[0, 0], [W, 0], [W, H], [0, H]], float)
-    off = tc - tc.mean(axis=0) - (rect_ident - rect_ident.mean(axis=0))
-    scale_ok = np.ptp(tc[:, 0]) / W
-    if float(np.max(np.abs(off / max(scale_ok, 1e-6)))) < max(4.0, 0.006 * max(W, H)):
+    scale_ok = max(float(np.ptp(tc[:, 0])) / W, 1e-6)
+    off = (tc - tc.mean(axis=0)) / scale_ok - (rect_ident - rect_ident.mean(axis=0))
+    if float(np.max(np.abs(off))) < max(4.0, 0.008 * max(W, H)):
         return None
     # 펴진 사진 전체가 들어가는 범위 (글자 영역의 1.5배까지로 제한)
     x0 = max(float(tc[:, 0].min()), -0.25 * tw)
@@ -958,7 +1155,7 @@ def rectify_by_text(arr: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     box = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
     hb = np.c_[box, np.ones(4)] @ M.T
     q = hb[:, :2] / hb[:, 2:3]
-    out = np.ascontiguousarray(_warp(arr, q, out_w, out_h, fill=paper))
+    out = np.ascontiguousarray(_warp(arr, q, out_w, out_h, fill=paper, cubic=upscale > 1.0))
     inside = _warp(np.full((H, W, 1), 255, np.uint8), q, out_w, out_h, fill=(0,))
     return out, inside[:, :, 0] < 128
 
@@ -1352,12 +1549,13 @@ def _mostly_paper(arr: np.ndarray) -> bool:
     return float(_analyze_flat(small)["paper"].mean()) >= 0.55
 
 
-def process_photo_page(page: pymupdf.Page, find_quad: bool = True) -> Optional[Tuple[bytes, int, int, List[str]]]:
+def process_photo_page(page: pymupdf.Page, find_quad: bool = True) -> Optional[Tuple[List[Tuple[bytes, int, int]], List[str]]]:
     """
     사진 한 장짜리 페이지를 정리: 종이 찾아 펴기 -> 책 휘어짐 펴기 -> 가장자리 손가락 지우기.
-    바뀐 것이 없으면 None. 반환: (jpeg, 폭, 높이, 한 일 목록)
+    흰 책상 위 펼친 책처럼 경계선으로 찾은 경우는 두 쪽으로 나눠 쪽마다 따로 바로잡고 글자 둘레로 자름.
+    바뀐 것이 없으면 None. 반환: ([(jpeg, 폭, 높이), ...], 한 일 목록)
     """
-    quad = find_paper_in_page(page) if find_quad else None
+    quad, by_edges = _find_paper(page) if find_quad else (None, False)
     img, k = _render_page_array(page)
     notes: List[str] = []
     if quad is not None:
@@ -1376,7 +1574,7 @@ def process_photo_page(page: pymupdf.Page, find_quad: bool = True) -> Optional[T
         notes.append("휘어진 면 펴기")
     elif quad is None:
         # 종이 테두리가 안 보이게 꽉 차게(또는 비스듬히) 찍은 평평한 인쇄물: 글줄·문단 끝선으로 바로잡기
-        r = rectify_by_text(arr)
+        r = rectify_by_text(arr, upscale=_upscale_factor(arr.shape[1], arr.shape[0]))
         if r is not None:
             arr, outside = r
             notes.append("글자 기준 기울기·원근 바로잡기")
@@ -1398,7 +1596,166 @@ def process_photo_page(page: pymupdf.Page, find_quad: bool = True) -> Optional[T
             notes.append("휘어진 글줄 펴기")
     if not notes:
         return None
-    return _encode_jpeg(arr), arr.shape[1], arr.shape[0], notes
+    pages = [arr]
+    if by_edges:
+        # 펼친 책의 두 쪽은 서로 다른 각도로 놓여 있어 한 번에 펴면 쪽마다 비스듬함이 남음
+        gx = _spread_gutter(arr)
+        if gx is not None:
+            pages = [np.ascontiguousarray(arr[:, :gx]), np.ascontiguousarray(arr[:, gx:])]
+            notes.append("두 쪽으로 나누기")
+        fixed = False
+        for i, pg in enumerate(pages):
+            # 글자 기준으로 바로잡은 것이 실제로 글줄을 더 반듯하게 만들 때만 씀
+            score0, ang0 = _skew_score(pg)
+            r = rectify_by_text(pg, max_tilt=8.0)
+            if r is not None:
+                score1, ang1 = _skew_score(r[0])
+                if score1 < score0 - 0.1:
+                    pg, ang0 = r[0], ang1
+                    fixed = True
+            # 남은 전체 기울기는 돌려서 맞춤
+            if ang0 is not None and abs(ang0) >= 0.25:
+                pg = _rotate(pg, ang0)
+                fixed = True
+            pages[i] = _crop_to_content(pg)
+        if fixed:
+            notes.append("쪽마다 기울기 바로잡기")
+    return [(_encode_jpeg(a), a.shape[1], a.shape[0]) for a in pages], notes
+
+
+def _cell_angles(arr: np.ndarray) -> np.ndarray:
+    """쪽을 3x3 칸으로 나눠 칸마다 글줄 기울기(도, 시계 방향 +). 글자가 적은 칸은 뺌"""
+    small, _ = _downsample(arr, 900)
+    g = small[:, :, :3].mean(axis=2)
+    h, w = g.shape
+    bg = _box_mean(_max_filter(g, max(2, int(max(h, w) * 0.01))), max(2, int(max(h, w) * 0.02)))
+    D = np.clip(1.0 - g / np.maximum(bg, 1.0), 0.0, 1.0)
+    angs = []
+    cand = np.arange(-8.0, 8.001, 0.2)
+    tans = np.tan(np.radians(cand))
+    for i in range(3):
+        for j in range(3):
+            c = D[int(h * (0.05 + 0.3 * i)):int(h * (0.35 + 0.3 * i)), int(w * (0.05 + 0.3 * j)):int(w * (0.35 + 0.3 * j))]
+            ch, cw = c.shape
+            ys, xs = np.nonzero(c > 0.3)
+            if len(xs) < 0.01 * ch * cw:
+                continue
+            best, ba = -1.0, 0.0
+            for a, t in zip(cand, tans):
+                yy = np.round(ys - (xs - cw / 2) * t).astype(np.int64)
+                ok = (yy >= 0) & (yy < ch)
+                prof = np.bincount(yy[ok], minlength=ch).astype(np.float64)
+                sc = float((np.diff(prof) ** 2).sum())
+                if sc > best:
+                    best, ba = sc, float(a)
+            angs.append(ba)
+    return np.array(angs)
+
+
+def _skew_score(arr: np.ndarray) -> Tuple[float, Optional[float]]:
+    """(글줄이 얼마나 비뚤어졌나: 칸별 기울기 절댓값 중앙값, 전체 기울기 중앙값). 글자가 없으면 (0, None)"""
+    a = _cell_angles(arr)
+    if len(a) < 3:
+        return 0.0, None
+    return float(np.median(np.abs(a))), float(np.median(a))
+
+
+def _rotate(arr: np.ndarray, deg: float) -> np.ndarray:
+    """deg만큼 기운 글줄이 수평이 되도록 돌림 (크기 유지, 빈 곳은 종이색)"""
+    H, W = arr.shape[:2]
+    t = math.radians(deg)
+    c, s = math.cos(t), math.sin(t)
+    cx, cy = W / 2.0, H / 2.0
+    # 출력 (x, y) -> 원본: 글줄 기울기만큼 되돌려 읽음
+    corners = np.array([[0, 0], [W, 0], [W, H], [0, H]], float) - [cx, cy]
+    src = np.stack([corners[:, 0] * c - corners[:, 1] * s, corners[:, 0] * s + corners[:, 1] * c], axis=1) + [cx, cy]
+    small, _ = _downsample(arr, 300)
+    v = small[:, :, :3].reshape(-1, 3)
+    paper = np.median(v[v.max(axis=1) >= np.percentile(v.max(axis=1), 70)], axis=0)
+    return np.ascontiguousarray(_warp(arr, src, W, H, fill=paper))
+
+
+def _spread_gutter(arr: np.ndarray) -> Optional[int]:
+    """가로로 긴 사진이 펼친 두 쪽이면 제본선 x (가운데 부근에서 글자 없이 조용한 세로 띠), 아니면 None"""
+    H, W = arr.shape[:2]
+    if W < 1.05 * H:
+        return None
+    small, f = _downsample(arr, 1000)
+    g = small[:, :, :3].mean(axis=2)
+    h, w = g.shape
+    bg = _box_mean(_max_filter(g, max(2, int(max(h, w) * 0.01))), max(2, int(max(h, w) * 0.02)))
+    D = np.clip(1.0 - g / np.maximum(bg, 1.0), 0.0, 1.0)
+    texture = np.abs(np.diff(D, axis=0)).mean(axis=0)
+    tex = _box_mean(texture[None, :], max(2, w // 200))[0]
+    c0, c1 = int(w * 0.35), int(w * 0.65)
+    mid = tex[c0:c1]
+    med = float(np.median(tex[int(w * 0.1):int(w * 0.9)]))
+    if med <= 0 or float(mid.min()) > 0.35 * med:
+        return None  # 가운데에 글자 없는 띠가 없으면 한 쪽짜리
+    quiet = mid <= mid.min() + 0.25 * (med - mid.min())
+    idx = np.nonzero(quiet)[0]
+    runs, start = [], idx[0]
+    for a_, b_ in zip(idx[:-1], idx[1:]):
+        if b_ != a_ + 1:
+            runs.append((start, a_)); start = b_
+    runs.append((start, idx[-1]))
+    r0, r1 = max(runs, key=lambda r: r[1] - r[0])
+    gx = c0 + (r0 + r1) // 2
+    # 양쪽 모두 글자가 충분해야 두 쪽
+    if texture[:gx].mean() < 0.3 * med or texture[gx:].mean() < 0.3 * med:
+        return None
+    return int(gx * f)
+
+
+def _crop_to_content(arr: np.ndarray) -> np.ndarray:
+    """
+    글자·그림이 있는 본문 덩어리 둘레(+여백)만 남김. 가장자리에 걸친 책상·옆 쪽 조각·책 두께가 빠짐.
+    본문과 넓은 빈 틈으로 떨어진 왼쪽·오른쪽 가장자리의 좁은 글자 띠(옆 쪽 글자)도 뺌.
+    """
+    small, f = _downsample(arr, 800)
+    a = small[:, :, :3]
+    h, w = a.shape[:2]
+    v = a.max(axis=2); mn = a.min(axis=2)
+    bg = _box_mean(_max_filter(v, max(2, int(max(h, w) * 0.012))), max(2, int(max(h, w) * 0.02)))
+    dark = (bg - v) / np.maximum(bg, 1.0) > 0.25
+    colored = ((v - mn) / np.maximum(v, 1.0) > 0.25) & (v > 60)
+    m = dark | colored
+    bh, bw = max(2, int(h * 0.012)), max(2, int(w * 0.012))
+    m[:bh] = m[-bh:] = False
+    m[:, :bw] = m[:, -bw:] = False
+    if m.sum() < 0.002 * h * w:
+        return arr
+
+    def main_span(prof, n, across, drop_edge_strips=True):
+        on = prof > max(1, 0.004 * across)
+        idx = np.nonzero(on)[0]
+        if len(idx) == 0:
+            return 0, n
+        gap = max(3, int(n * 0.04))
+        groups = np.split(idx, np.nonzero(np.diff(idx) > gap)[0] + 1)
+        weights = [prof[g].sum() for g in groups]
+        tot = sum(weights)
+        keep = [g for g, wt in zip(groups, weights)
+                if not (drop_edge_strips and (g[-1] - g[0]) < 0.12 * n
+                        and (g[0] < 0.15 * n or g[-1] > 0.85 * n) and wt < 0.08 * tot)]
+        if not keep:
+            keep = groups
+        return int(keep[0][0]), int(keep[-1][-1]) + 1
+
+    rows_p = m.sum(axis=1)
+    cols_p = m.sum(axis=0)
+    y0, y1 = main_span(rows_p, h, w, drop_edge_strips=False)  # 위아래 쪽번호·머리말은 남김
+    x0, x1 = main_span(cols_p, w, h)
+    pad = int(0.03 * max(h, w))
+    x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+    x1, y1 = min(w, x1 + pad), min(h, y1 + pad)
+    if (x1 - x0) * (y1 - y0) > 0.97 * h * w or (x1 - x0) < 0.3 * w or (y1 - y0) < 0.3 * h:
+        return arr
+    H, W = arr.shape[:2]
+    X0, Y0 = x0 * f, y0 * f
+    X1 = W if x1 >= w else x1 * f
+    Y1 = H if y1 >= h else y1 * f
+    return np.ascontiguousarray(arr[Y0:Y1, X0:X1])
 
 
 # ---------------------------------------------------------------- 사진 페이지 판정
@@ -1499,13 +1856,15 @@ def images_to_pdf(paths, detect_paper: bool = True, verbose: bool = True) -> Tup
                 tpage = tmp[0]
                 res = process_photo_page(tpage) if detect_paper else None
                 if res is not None:
-                    jpg, w, h, notes = res
-                    pw, ph = page_size_for_pixels(w, h)
-                    np_ = out.new_page(width=pw, height=ph)
-                    np_.insert_image(np_.rect, stream=jpg)
-                    processed.append(len(out) - 1)
+                    parts, notes = res
+                    for jpg, w, h in parts:
+                        pw, ph = page_size_for_pixels(w, h)
+                        np_ = out.new_page(width=pw, height=ph)
+                        np_.insert_image(np_.rect, stream=jpg)
+                        processed.append(len(out) - 1)
                     if verbose:
-                        print(f"  · {_name(path)}: {', '.join(notes)} ({w}x{h}px)")
+                        sizes = ", ".join(f"{w}x{h}px" for _, w, h in parts)
+                        print(f"  · {_name(path)}: {', '.join(notes)} ({sizes})")
                 else:
                     pw, ph = page_size_for_pixels(int(tpage.rect.width), int(tpage.rect.height))
                     np_ = out.new_page(width=pw, height=ph)
@@ -1518,28 +1877,45 @@ def images_to_pdf(paths, detect_paper: bool = True, verbose: bool = True) -> Tup
     return out, processed
 
 
-def flatten_photo_pages(doc: pymupdf.Document, page_indices, verbose: bool = True) -> List[int]:
+def flatten_photo_pages(doc: pymupdf.Document, page_indices, verbose: bool = True) -> Tuple[List[int], List[int]]:
     """
     PDF 안의 '사진 한 장짜리' 페이지를 사진 입력과 같은 방식으로 정리해서 교체.
-    휴대폰 사진을 그대로 PDF로 만든 경우(페이지가 사진 픽셀 크기라 매우 큼)만 대상. 반환: 바뀐 쪽 번호 목록
+    휴대폰 사진을 그대로 PDF로 만든 경우(페이지가 사진 픽셀 크기라 매우 큼)만 대상.
+    펼친 책 사진은 두 쪽으로 나뉘어 쪽 수가 늘 수 있음.
+    반환: (바뀐 쪽 번호 목록, 쪽 수가 바뀐 뒤의 대상 쪽 번호 목록)
     """
-    changed: List[int] = []
-    for i in page_indices:
+    selected = sorted(page_indices)
+    results = {}
+    for i in selected:
         page = doc[i]
         if max(page.rect.width, page.rect.height) < 1500 or not page_is_single_photo(page):
             continue
         res = process_photo_page(page)
-        if res is None:
-            continue
-        jpg, w, h, notes = res
-        pw, ph = page_size_for_pixels(w, h)
-        new = doc.new_page(pno=i, width=pw, height=ph)
-        new.insert_image(new.rect, stream=jpg)
-        doc.delete_page(i + 1)
-        changed.append(i)
-        if verbose:
-            print(f"  · {i + 1}쪽: {', '.join(notes)} ({w}x{h}px)")
-    return changed
+        if res is not None:
+            results[i] = res
+    # 뒤쪽부터 바꿔야 앞쪽 번호가 밀리지 않음
+    for i in sorted(results, reverse=True):
+        parts, notes = results[i]
+        for j, (jpg, w, h) in enumerate(parts):
+            pw, ph = page_size_for_pixels(w, h)
+            new = doc.new_page(pno=i + j, width=pw, height=ph)
+            new.insert_image(new.rect, stream=jpg)
+        doc.delete_page(i + len(parts))
+    changed: List[int] = []
+    new_selected: List[int] = []
+    shift = 0
+    for i in selected:
+        n = len(results[i][0]) if i in results else 1
+        for j in range(n):
+            new_selected.append(i + shift + j)
+            if i in results:
+                changed.append(i + shift + j)
+        if verbose and i in results:
+            parts, notes = results[i]
+            sizes = ", ".join(f"{w}x{h}px" for _, w, h in parts)
+            print(f"  · {i + 1}쪽: {', '.join(notes)} ({sizes})")
+        shift += n - 1
+    return changed, new_selected
 
 
 def _name(path) -> str:

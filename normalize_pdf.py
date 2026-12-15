@@ -1391,7 +1391,9 @@ def normalize_pdf(
 
     # 휴대폰 사진을 그대로 PDF로 만든 페이지: 사진 속 종이를 찾아 반듯하게 펴고 배경(책상 등)을 잘라냄
     if layout == "normalize" and crop_artifacts:
-        photo_set = set(photo_pages or ()) | set(flatten_photo_pages(src_doc, selected_indices, verbose=verbose))
+        flat_changed, selected_indices = flatten_photo_pages(src_doc, selected_indices, verbose=verbose)
+        photo_set = set(photo_pages or ()) | set(flat_changed)
+        total_pages = len(src_doc)
     else:
         photo_set = set()
 
