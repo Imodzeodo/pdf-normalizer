@@ -353,6 +353,42 @@ def text_dir_counts(
     return counts, total
 
 
+def orientation_from_lines(page: pymupdf.Page, lines: List[dict]) -> Optional[int]:
+    """
+    Apple Vision 결과의 글줄 방향으로 필요한 회전각 판정. 글자가 너무 적으면 None(다른 방법으로 판정).
+    """
+    counts, total = text_dir_counts(page, lines)
+    if total < 20:
+        return None
+    best, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    if best == 0 or best_cnt / total < 0.60:
+        return 0
+    if best in (90, 270) and page.rect.height >= page.rect.width * 1.25 and best_cnt < 150:
+        # 확실히 세로로 긴 페이지를 눕히는 건 본문이 충분할 때만 (표지·속표지의 세로쓰기 제목 오판 방지)
+        return 0
+    return best
+
+
+def text_layer_looks_garbled(page: pymupdf.Page) -> bool:
+    """
+    기존 텍스트 레이어가 누운·뒤집힌 글자를 억지로 읽은 엉터리인지 대략 판단 (tesseract 경로용).
+    1~2글자짜리 줄이 많거나, 한글·영문·숫자·일반 문장부호가 아닌 글자(한자 오인식 등)가 많으면 의심.
+    """
+    lines = [ln for ln in page.get_text().split("\n") if ln.strip()]
+    if len(lines) < 5:
+        return False
+    short = sum(1 for ln in lines if len(ln.replace(" ", "")) <= 2) / len(lines)
+    chars = [ch for ch in "".join(lines) if not ch.isspace()]
+    if not chars:
+        return False
+    ok_punct = set(".,:;!?\"'()[]-–—·…‘’“”/%&*~<>「」『』《》〈〉")
+    normal = sum(
+        1 for ch in chars
+        if ("\uac00" <= ch <= "\ud7a3") or ch.isascii() and (ch.isalnum() or ch in ok_punct) or ch in ok_punct
+    )
+    return short > 0.40 or normal / len(chars) < 0.80
+
+
 def detect_90_rotation(
     page: pymupdf.Page,
     ref_aspect: float = 0.66,
@@ -1338,6 +1374,8 @@ def normalize_pdf(
         raise
 
     ocr_cache: Dict[int, List[dict]] = {}
+    # 맥(Apple Vision)이면 OCR 모드와 무관하게 이미지 글줄 방향으로 회전 판정 (쪽당 약 0.2초)
+    vision_orient = auto_rotate and layout != "keep" and get_ocr_backend() == "apple-vision"
 
     def get_page_ocr_if_needed(pno: int, page: pymupdf.Page, allow_ocr: bool = True) -> Tuple[Optional[List[dict]], bool, bool]:
         """
@@ -1459,9 +1497,32 @@ def normalize_pdf(
         elif page_has_existing_text(src_page):
             stats["ocr_reused"] += 1
 
-        # (1) 회전 감지 (수동 오버라이드 우선 -> 90도 자동 감지 -> 180도 자동 감지)
+        # (1) 회전 감지 (수동 오버라이드 우선 -> 이미지 글줄 방향 -> 90도 자동 감지 -> 180도 자동 감지)
+        vision_rot = None
+        if (pno + 1) not in rotate_overrides and vision_orient:
+            # 맥: 기존 텍스트 레이어는 믿지 않고(ABBYY·vFlat이 뒤집히거나 누운 페이지를 엉터리로 읽어
+            # 바른 방향 글자처럼 넣어둔 경우가 많음) Apple Vision으로 이미지 자체의 글줄 방향을 확인
+            orient_lines = src_ocr_lines
+            if orient_lines is not None:
+                vision_rot = orientation_from_lines(src_page, orient_lines)
+            elif has_sufficient_ink(src_page):
+                # 빠르게: 페이지 가운데 띠만 저해상도로 읽음(쪽당 약 0.2초). 글자가 부족하면 전체 페이지,
+                # 그래도 부족하면(작은 글씨 등) 해상도를 올려 한 번 더
+                pr = src_page.rect
+                center = pymupdf.Rect(
+                    pr.x0 + pr.width * 0.25, pr.y0 + pr.height * 0.38,
+                    pr.x0 + pr.width * 0.75, pr.y0 + pr.height * 0.62,
+                )
+                for probe_clip, probe_dpi in ((center, 100), (None, 100), (None, 150)):
+                    vision_rot = orientation_from_lines(
+                        src_page, run_ocr_on_page(src_page, clip=probe_clip, dpi=probe_dpi, langs=ocr_langs)
+                    )
+                    if vision_rot is not None:
+                        break
         if (pno + 1) in rotate_overrides:
             rot = rotate_overrides[pno + 1]
+        elif vision_rot is not None:
+            rot = vision_rot
         elif auto_rotate:
             rot = detect_90_rotation(src_page, ref_aspect=ref_aspect, precomputed_lines=src_ocr_lines)
             if rot == 0 and orig_rect.height > orig_rect.width:
@@ -1473,12 +1534,30 @@ def normalize_pdf(
                 )
             # tesseract(윈도우·리눅스)는 글줄 방향 정보를 주지 않으므로, 가로형 페이지이거나
             # 인식 신뢰도가 낮은 페이지(누움·뒤집힘 의심)는 4방향 인식 비교로 한 번 더 확인
-            if rot == 0 and ocr_backend == "tesseract" and src_ocr_lines:
+            if rot in (90, 270) and ocr_backend == "tesseract":
+                # 이미지 모양만으로는 시계/반시계 방향을 자주 틀리므로 4방향 인식 비교로 방향 확정
+                rot = detect_rotation_tesseract(src_page, ocr_langs) or rot
+            elif rot == 0 and ocr_backend == "tesseract":
                 im_chk = get_primary_image_rect(src_page)
-                if im_chk.width > im_chk.height * 1.05 or ocr_lines_look_unreliable(src_ocr_lines):
+                suspicious = im_chk.width > im_chk.height * 1.05 or (
+                    im_chk.width / max(1.0, im_chk.height) > ref_aspect * 1.25
+                )
+                if src_ocr_lines:
+                    suspicious = suspicious or ocr_lines_look_unreliable(src_ocr_lines)
+                elif src_ocr_lines is None and page_has_existing_text(src_page):
+                    suspicious = suspicious or text_layer_looks_garbled(src_page)
+                if suspicious:
                     rot = detect_rotation_tesseract(src_page, ocr_langs)
         else:
             rot = 0
+
+        if rot != 0 and not needs_ocr_embed and ocr_backend is not None and page_has_existing_text(src_page):
+            # 회전이 필요한 페이지의 기존 텍스트는 대부분 엉터리(누운·뒤집힌 글자를 억지로 읽은 것)이므로
+            # 지우고 바로 세운 상태로 새로 OCR
+            needs_ocr_embed = True
+            strip_old_text = True
+            stats["ocr_applied"] += 1
+            stats["ocr_reused"] -= 1
 
         tmp_doc = None
         if rot != 0:
@@ -1844,12 +1923,15 @@ def ask_ocr_mode(input_path: Path, pages_spec: Optional[str]) -> str:
 
 def ask_layout_mode() -> str:
     """실행할 때 페이지 배치(자르기·확대) 방식을 고르게 함"""
+    # 맥은 모든 페이지의 방향을 Apple Vision으로 확인 (쪽당 약 0.2초)
+    t = "쪽당 +0.2초" if get_ocr_backend() == "apple-vision" else ""
     rows = [
-        ("normalize", "전체 정리", "", "회전·양면 분할·손가락/책등 자르기·글자 크기 통일·A4 등 용지 통일"),
-        ("rotate", "회전만 바로잡기", "", "누운·뒤집힌 페이지만 세우고, 크기·여백·배율은 원본 그대로"),
-        ("keep", "그대로 두기", "", "페이지는 손대지 않고 OCR·색상 처리만"),
+        ("normalize", "전체 정리", t, "회전·양면 분할·손가락/책등 자르기·글자 크기 통일·A4 등 용지 통일"),
+        ("rotate", "회전만 바로잡기", t, "누운·뒤집힌 페이지만 세우고, 크기·여백·배율은 원본 그대로"),
+        ("keep", "그대로 두기", "추가 시간 없음" if t else "", "페이지는 손대지 않고 OCR·색상 처리만"),
     ]
-    return _ask_menu("페이지 배치 방식을 선택하세요:", rows)
+    notes = ["(시간은 페이지 방향 확인에 드는 추가 시간)"] if t else []
+    return _ask_menu("페이지 배치 방식을 선택하세요:", rows, notes=notes)
 
 
 def ask_color_mode() -> str:
