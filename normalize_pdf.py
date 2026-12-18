@@ -35,6 +35,7 @@ import pymupdf
 
 from color_filter import COLOR_MODE_LABELS, COLOR_MODES, apply_color_mode
 from photo_doc import IMAGE_EXTS, flatten_photo_pages, images_to_pdf
+from text_export import default_txt_note, txt_path_for, write_text_file
 from ocr_engine import (
     detect_rotation_tesseract,
     embed_ocr_text_layer,
@@ -1984,6 +1985,16 @@ def ask_color_mode() -> str:
     )
 
 
+def ask_output_format(ocr_mode: str) -> bool:
+    """실행할 때 결과 파일 형식을 고르게 함. TXT도 만들면 True"""
+    rows = [
+        ("pdf", "PDF만", "", "글자 검색·복사가 되는 PDF (텍스트 레이어 포함)"),
+        ("txt", "PDF + TXT", "", "같은 이름의 .txt 파일에 본문 글자도 따로 저장 (두 단 페이지는 단 순서대로)"),
+    ]
+    note = default_txt_note(ocr_mode)
+    return _ask_menu("결과 파일 형식을 선택하세요:", rows, notes=[note] if note else []) == "txt"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="스캔 PDF의 페이지 크기·글자 크기(배율)·여백을 통일하고 양면/회전/손가락을 자동 보정합니다."
@@ -2024,6 +2035,12 @@ def main():
     parser.add_argument("--ocr-dpi", type=int, default=200, help="OCR 렌더링 해상도 DPI (기본: 200)")
     parser.add_argument("--pages", type=str, default=None, help="특정 페이지만 처리 (예: '1,6,40-42,127')")
     parser.add_argument("--rotate-pages", type=str, default=None, help="특정 페이지 회전 수동 지정 (예: '6:270,382:180')")
+    parser.add_argument(
+        "--txt",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="정리본 PDF와 같은 이름의 .txt(글자만)도 저장 (지정하지 않으면 실행할 때 물어봄, 스크립트 실행이면 끔)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="PDF 저장 없이 분석 및 계획만 출력")
     parser.add_argument("--report", type=Path, default=None, help="변환 상세 내역 JSON 리포트 저장 경로")
     parser.add_argument("-q", "--quiet", action="store_true", help="진행 로그 숨김")
@@ -2069,6 +2086,8 @@ def main():
             args.ocr = ask_ocr_mode(args.source, args.pages) if interactive else "auto"
         if args.color is None:
             args.color = ask_color_mode() if interactive else "original"
+        if args.txt is None:
+            args.txt = ask_output_format(args.ocr) if interactive else False
 
         output_path = args.output
         if output_path is None and not args.dry_run:
@@ -2080,6 +2099,14 @@ def main():
             output_path = base.with_name(f"{stem}{suffix}.pdf")
 
         _run(args, output_path, display_name)
+        if args.txt and output_path is not None and not args.dry_run:
+            txt_path = txt_path_for(output_path)
+            n, empty = write_text_file(output_path, txt_path)
+            if not args.quiet:
+                msg = f"글자 파일 저장: {txt_path}"
+                if empty:
+                    msg += f" (글자가 없는 쪽 {empty}/{n}쪽)"
+                print(msg)
     except UserInputError as e:
         print(f"오류: {e}", file=sys.stderr)
         sys.exit(2)
